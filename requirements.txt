@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+alembic
+pydantic
+pydantic-settings
+python-multipart
+websockets
+apscheduler
+playwright
+pillow
+numpy
+opencv-python-headless
+onnxruntime
+psycopg2-binary
+pydantic[email]
+python-dotenv
