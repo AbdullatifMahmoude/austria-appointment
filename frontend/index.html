@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Austria Embassy Appointment Bot</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <h1>🤖 Austria Embassy Appointment Bot</h1>
+            <div class="connection-status" id="connectionStatus">
+                <span class="status-dot"></span>
+                <span>Disconnected</span>
+            </div>
+        </header>
+
+        <main>
+            <!-- Add / Edit Person Form -->
+            <section class="form-section">
+                <h2 id="formTitle">➕ Add New Person</h2>
+                <form id="personForm">
+                    <div class="form-grid">
+                        <!-- Personal Info -->
+                        <div class="form-group">
+                            <label>Last Name *</label>
+                            <input type="text" name="lastname" required>
+                        </div>
+                        <div class="form-group">
+                            <label>First Name *</label>
+                            <input type="text" name="firstname" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Date of Birth *</label>
+                            <input type="date" name="date_of_birth" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Sex *</label>
+                            <select name="sex" required>
+                                <option value="1">Male</option>
+                                <option value="2">Female</option>
+                            </select>
+                        </div>
+
+                        <!-- Contact Info -->
+                        <div class="form-group">
+                            <label>Email *</label>
+                            <input type="email" name="email" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Phone Number *</label>
+                            <input type="text" name="telephone" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Street *</label>
+                            <input type="text" name="street" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Postcode *</label>
+                            <input type="text" name="postcode" required>
+                        </div>
+                        <div class="form-group">
+                            <label>City *</label>
+                            <input type="text" name="city" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Country (code) *</label>
+                            <input type="text" name="country" value="65" required>
+                            <small>65 = Egypt</small>
+                        </div>
+
+                        <!-- Birth Info -->
+                        <div class="form-group">
+                            <label>Last Name at Birth</label>
+                            <input type="text" name="lastname_at_birth">
+                        </div>
+                        <div class="form-group">
+                            <label>Nationality at Birth (code)</label>
+                            <input type="text" name="nationality_at_birth" value="71">
+                            <small>71 = Egypt</small>
+                        </div>
+                        <div class="form-group">
+                            <label>Country of Birth (code)</label>
+                            <input type="text" name="country_of_birth" value="71">
+                        </div>
+                        <div class="form-group">
+                            <label>Place of Birth</label>
+                            <input type="text" name="place_of_birth">
+                        </div>
+                        <div class="form-group">
+                            <label>Nationality for Application (code) *</label>
+                            <input type="text" name="nationality_for_application" value="71" required>
+                        </div>
+
+                        <!-- Passport Info -->
+                        <div class="form-group">
+                            <label>Passport Number *</label>
+                            <input type="text" name="traveldocument_number" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Date of Issue *</label>
+                            <input type="date" name="traveldocument_date_of_issue" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Valid Until *</label>
+                            <input type="date" name="traveldocument_valid_until" required>
+                        </div>
+                        <div class="form-group">
+                            <label>Issuing Authority (code) *</label>
+                            <input type="text" name="traveldocument_issuing_authority" value="71" required>
+                        </div>
+                    </div>
+
+                    <!-- Calendar Selection -->
+                    <div class="calendar-selection">
+                        <h3>📅 Select Reservation</h3>
+                        <div class="radio-group" id="reservationSelectionContainer">
+                            <p style="color: #666;">Loading reservation categories...</p>
+                        </div>
+                    </div>
+
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn-primary" id="submitBtn">💾 Save & Start Monitoring</button>
+                        <button type="button" class="btn btn-warning" id="cancelEditBtn" style="display: none;"
+                            onclick="cancelEdit()">✖ Cancel Edit</button>
+                    </div>
+                </form>
+            </section>
+
+
+            <!-- Active Monitors -->
+            <section class="monitors-section">
+                <h2>🔍 Active Monitors</h2>
+                <div id="activeMonitors" class="monitors-grid">
+                    <!-- Dynamically filled -->
+                </div>
+            </section>
+
+            <!-- All Persons -->
+            <section class="persons-section">
+                <h2>👥 All Persons</h2>
+                <div id="personsList" class="persons-grid">
+                    <!-- Dynamically filled -->
+                </div>
+            </section>
+
+            <!-- Real-time Logs -->
+            <section class="logs-section">
+                <h2>📊 Live Activity Log</h2>
+                <div class="logs-table-wrapper">
+                    <table class="logs-table">
+                        <thead>
+                            <tr>
+                                <th>Time</th>
+                                <th>Type</th>
+                                <th>Person</th>
+                                <th>Message</th>
+                            </tr>
+                        </thead>
+                        <tbody id="logsContainer">
+                            <!-- Real-time logs appear here -->
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- Notification Toast -->
+    <div id="toast" class="toast"></div>
+
+    <script src="js/app.js?v=20240310_01"></script>
+</body>
+
+</html>
