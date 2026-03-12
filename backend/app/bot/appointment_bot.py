@@ -2,10 +2,11 @@ import functools
 import re
 import asyncio
 import sys
+import gc
 import cv2
 from pathlib import Path
 
-# Limit OpenCV threads to prevent thread exhaustion
+# Limit OpenCV threads globally to prevent thread exhaustion
 cv2.setNumThreads(1)
 from typing import Optional, Callable
 from playwright.async_api import async_playwright
@@ -48,21 +49,54 @@ class AppointmentBot:
     # ── lifecycle ──────────────────────────────────────────────
 
     async def init(self):
-        """Create a new context and page."""
+        """Create a new context and page with resource blocking for maximum RAM efficiency."""
         if not self.browser:
             from playwright.async_api import async_playwright
             self.playwright = await async_playwright().start()
             self.browser = await self.playwright.chromium.launch(
                 headless=self.headless,
-                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-setuid-sandbox",
+                    "--no-first-run",
+                    "--no-zygote",
+                    "--single-process",  # Reduces overhead in single-browser mode
+                    "--disable-extensions",
+                    "--disable-component-update",
+                    "--disable-features=Translate,OptimizationHints,MediaRouter",
+                ],
             )
             self.own_browser = True
 
-        self.context = await self.browser.new_context()
+        # Create context with a generic user agent and reduced viewport
+        self.context = await self.browser.new_context(
+            viewport={'width': 1280, 'height': 800},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        )
+        
         self.page = await self.context.new_page()
 
+        # ── Resource Interception (Performance Engineer's Secret) ──
+        # Block everything EXCEPT the HTML and Captcha images
+        async def intercept_route(route):
+            resource_type = route.request.resource_type
+            url = route.request.url.lower()
+            
+            # Allow: document (HTML), xhr/fetch (API), and specifically the Captcha image
+            if resource_type in ["document", "xhr", "fetch", "script"]:
+                await route.continue_()
+            elif resource_type == "image" and ("captcha" in url or "logo" in url):
+                await route.continue_()
+            else:
+                # Block fonts, stylesheets, media, and other images
+                await route.abort()
+
+        await self.page.route("**/*", intercept_route)
+
     async def close(self):
-        """Clean up context and optionally browser."""
+        """Clean up context and force garbage collection."""
         if self.page:
             try: await self.page.close()
             except: pass
@@ -75,6 +109,13 @@ class AppointmentBot:
                 await self.browser.close()
             except Exception:
                 pass
+        
+        # Explicitly clear references to help GC
+        self.page = None
+        self.context = None
+        
+        # Manually trigger garbage collection (crucial for long-running bots)
+        gc.collect()
 
     # ── captcha solver  (matches reference script exactly) ────
 
