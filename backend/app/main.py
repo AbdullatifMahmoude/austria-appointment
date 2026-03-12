@@ -28,12 +28,16 @@ Base.metadata.create_all(bind=engine)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Verify event loop type on startup
-    loop = asyncio.get_running_loop()
-    loop_name = type(loop).__name__
-    print(f"Event loop: {loop_name}")
-    if sys.platform == 'win32' and 'Proactor' not in loop_name:
-        print("WARNING: ProactorEventLoop required on Windows for Playwright!")
+    # Verify event loop type on startup (Playwright requirement on Windows)
+    if sys.platform == 'win32':
+        loop = asyncio.get_running_loop()
+        loop_name = type(loop).__name__
+        if 'Proactor' not in loop_name:
+            raise RuntimeError(
+                f"\n\nFATAL ERROR: Event loop is {loop_name}.\n"
+                "Playwright REQUIRES 'ProactorEventLoop' on Windows.\n"
+                "Please run the app using 'python run.py' instead of the uvicorn CLI.\n"
+            )
 
     # Startup
     await monitor_service.start()
