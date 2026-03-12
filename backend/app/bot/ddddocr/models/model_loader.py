@@ -72,8 +72,13 @@ class ModelLoader:
             # 设置ONNX运行时日志级别
             onnxruntime.set_default_logger_severity(3)
             
+            # limit threads to prevent "can't start new thread" error
+            options = onnxruntime.SessionOptions()
+            options.intra_op_num_threads = 1
+            options.inter_op_num_threads = 1
+            
             # 创建推理会话
-            session = onnxruntime.InferenceSession(model_path, providers=self.providers)
+            session = onnxruntime.InferenceSession(model_path, providers=self.providers, sess_options=options)
             
             return session
             

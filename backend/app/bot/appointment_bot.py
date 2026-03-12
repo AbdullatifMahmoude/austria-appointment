@@ -2,7 +2,11 @@ import functools
 import re
 import asyncio
 import sys
+import cv2
 from pathlib import Path
+
+# Limit OpenCV threads to prevent thread exhaustion
+cv2.setNumThreads(1)
 from typing import Optional, Callable
 from playwright.async_api import async_playwright
 
@@ -33,38 +37,42 @@ class AppointmentBot:
     can be processed concurrently with separate browser instances.
     """
 
-    def __init__(self, headless: bool = True, playwright=None, person_label: str = "Bot"):
+    def __init__(self, headless: bool = True, browser=None, person_label: str = "Bot"):
         self.headless = headless
-        self.playwright = playwright
+        self.browser = browser
         self.person_label = person_label
-        self.browser = None
+        self.context = None
         self.page = None
-        self.own_playwright = False
+        self.own_browser = False
 
     # ── lifecycle ──────────────────────────────────────────────
 
     async def init(self):
-        """Launch a new browser window/context."""
-        if not self.playwright:
+        """Create a new context and page."""
+        if not self.browser:
+            from playwright.async_api import async_playwright
             self.playwright = await async_playwright().start()
-            self.own_playwright = True
+            self.browser = await self.playwright.chromium.launch(
+                headless=self.headless,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            self.own_browser = True
 
-        self.browser = await self.playwright.chromium.launch(
-            headless=self.headless,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
-        )
-        self.page = await self.browser.new_page()
+        self.context = await self.browser.new_context()
+        self.page = await self.context.new_page()
 
     async def close(self):
-        """Clean up browser resources safely."""
-        if self.browser:
+        """Clean up context and optionally browser."""
+        if self.page:
+            try: await self.page.close()
+            except: pass
+        if self.context:
+            try: await self.context.close()
+            except: pass
+            
+        if self.browser and self.own_browser:
             try:
                 await self.browser.close()
-            except Exception:
-                pass
-        if self.playwright and self.own_playwright:
-            try:
-                await self.playwright.stop()
             except Exception:
                 pass
 

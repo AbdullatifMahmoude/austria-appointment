@@ -23,15 +23,20 @@ class MonitorService:
         self.active_jobs = {}       # person_id -> job_id
         self.running_locks = {}     # person_id -> asyncio.Lock (prevent overlapping checks)
         self.playwright = None
+        self.browser = None
         self.is_stopping = False
 
     async def start(self):
         self.scheduler.start()
         print("Monitor service started")
 
-        # Start shared playwright instance
+        # Start shared playwright and browser instance
         from playwright.async_api import async_playwright
         self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(
+            headless=settings.HEADLESS,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+        )
 
         # Load active persons from DB and start monitoring
         db = SessionLocal()
@@ -45,6 +50,8 @@ class MonitorService:
     async def stop(self):
         self.is_stopping = True
         self.scheduler.shutdown(wait=False)
+        if self.browser:
+            await self.browser.close()
         if self.playwright:
             await self.playwright.stop()
 
@@ -139,11 +146,22 @@ class MonitorService:
                         },
                     }))
 
-                # ── Launch a FRESH browser for this person using shared Playwright ──
+                # ── Ensure Browser is Healthy (Self-healing for 24/7) ──
+                if not self.browser or not self.browser.is_connected():
+                    print("Shared browser disconnected or crashed. Restarting...")
+                    try:
+                        if self.browser: await self.browser.close()
+                    except: pass
+                    self.browser = await self.playwright.chromium.launch(
+                        headless=settings.HEADLESS,
+                        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+                    )
+
+                # ── Launch a FRESH context for this person ──
                 person_label = f"{person.firstname} {person.lastname}"
                 bot = AppointmentBot(
                     headless=settings.HEADLESS, 
-                    playwright=self.playwright,
+                    browser=self.browser,
                     person_label=person_label
                 )
                 await bot.init()
