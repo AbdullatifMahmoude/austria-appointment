@@ -277,7 +277,7 @@ class MonitorService:
 
             # Schedule NEXT run if still active and not booked
             if person_id in self.active_jobs:
-                delay = random.randint(25, 35)
+                delay = random.randint(120, 180)
                 next_run = datetime.now() + timedelta(seconds=delay)
                 
                 print(f"Person {person_id}: Next check scheduled in {delay}s at {next_run.strftime('%H:%M:%S')}")

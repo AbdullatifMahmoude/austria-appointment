@@ -62,7 +62,6 @@ class AppointmentBot:
                     "--disable-setuid-sandbox",
                     "--no-first-run",
                     "--no-zygote",
-                    "--single-process",  # Reduces overhead in single-browser mode
                     "--disable-extensions",
                     "--disable-component-update",
                     "--disable-features=Translate,OptimizationHints,MediaRouter",
@@ -78,19 +77,18 @@ class AppointmentBot:
         
         self.page = await self.context.new_page()
 
-        # ── Resource Interception (Performance Engineer's Secret) ──
-        # Block everything EXCEPT the HTML and Captcha images
+        # ── Resource Interception (Relaxed for Reliability) ──
         async def intercept_route(route):
             resource_type = route.request.resource_type
             url = route.request.url.lower()
             
-            # Allow: document (HTML), xhr/fetch (API), and specifically the Captcha image
-            if resource_type in ["document", "xhr", "fetch", "script"]:
+            # Allow: HTML, scripts, stylesheets (essential for many sites), and captcha
+            if resource_type in ["document", "xhr", "fetch", "script", "stylesheet"]:
                 await route.continue_()
             elif resource_type == "image" and ("captcha" in url or "logo" in url):
                 await route.continue_()
             else:
-                # Block fonts, stylesheets, media, and other images
+                # Still block fonts and media to save RAM
                 await route.abort()
 
         await self.page.route("**/*", intercept_route)
