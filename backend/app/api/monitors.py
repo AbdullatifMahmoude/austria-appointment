@@ -7,36 +7,41 @@ from app import crud, schemas
 router = APIRouter(prefix="/monitors", tags=["monitors"])
 
 
-@router.post("/{person_id}/start")
-async def start_monitoring(person_id: int, db: Session = Depends(get_db)):
-    person = crud.get_person(db, person_id)
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+@router.post("/{reservation_id}/start")
+async def start_monitoring(reservation_id: int, db: Session = Depends(get_db)):
+    reservation = crud.get_reservation(db, reservation_id)
+    if not reservation:
+        raise HTTPException(status_code=404, detail="Reservation not found")
 
-    # Mark person as active in DB
-    crud.update_person(db, person_id, schemas.PersonUpdate(is_active=True))
+    # Check for pending persons
+    next_person = crud.get_next_person_in_queue(db, reservation_id)
+    if not next_person:
+        raise HTTPException(status_code=400, detail="No pending persons in this reservation")
 
-    success = await monitor_service.start_monitoring(person_id)
+    # Mark reservation as active
+    crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=True))
+
+    success = await monitor_service.start_reservation_monitor(reservation_id)
     if not success:
-        raise HTTPException(status_code=400, detail="Already monitoring this person")
+        raise HTTPException(status_code=400, detail="Already monitoring this reservation")
 
-    return {"message": "Monitoring started", "person_id": person_id}
+    return {"message": "Monitoring started", "reservation_id": reservation_id}
 
 
-@router.post("/{person_id}/stop")
-async def stop_monitoring(person_id: int, db: Session = Depends(get_db)):
-    person = crud.get_person(db, person_id)
-    if not person:
-        raise HTTPException(status_code=404, detail="Person not found")
+@router.post("/{reservation_id}/stop")
+async def stop_monitoring(reservation_id: int, db: Session = Depends(get_db)):
+    reservation = crud.get_reservation(db, reservation_id)
+    if not reservation:
+        raise HTTPException(status_code=404, detail="Reservation not found")
 
-    success = await monitor_service.stop_monitoring(person_id)
+    # Mark reservation as inactive
+    crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+
+    success = await monitor_service.stop_reservation_monitor(reservation_id)
     if not success:
-        raise HTTPException(status_code=400, detail="Not monitoring this person")
+        raise HTTPException(status_code=400, detail="Not monitoring this reservation")
 
-    # Mark person as inactive in DB
-    crud.update_person(db, person_id, schemas.PersonUpdate(is_active=False))
-
-    return {"message": "Monitoring stopped", "person_id": person_id}
+    return {"message": "Monitoring stopped", "reservation_id": reservation_id}
 
 
 @router.get("/active")

@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
 
 from app.database import engine, Base
-from app.api import persons, monitors, websocket as ws_module
+from app.api import persons, monitors, reservations, websocket as ws_module
 from app.bot.monitor import monitor_service
 from app.core.config import settings
 
@@ -49,7 +49,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Austria Appointment Bot",
     description="Automated appointment booking system for Austrian Embassy",
-    version="1.0.0",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -63,6 +63,7 @@ app.add_middleware(
 )
 
 # Include routers
+app.include_router(reservations.router)
 app.include_router(persons.router)
 app.include_router(monitors.router)
 

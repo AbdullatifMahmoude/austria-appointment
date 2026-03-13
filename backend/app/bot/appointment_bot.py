@@ -37,82 +37,47 @@ class AppointmentBot:
     Each bot instance gets its OWN browser, so multiple people
     can be processed concurrently with separate browser instances.
     """
-
-    def __init__(self, headless: bool = True, browser=None, person_label: str = "Bot"):
-        self.headless = headless
-        self.browser = browser
+    def __init__(self, page=None, context=None, person_label: str = "Bot"):
+        self.page = page
+        self.context = context
         self.person_label = person_label
-        self.context = None
-        self.page = None
-        self.own_browser = False
 
     # ── lifecycle ──────────────────────────────────────────────
 
     async def init(self):
-        """Create a new context and page with resource blocking for maximum RAM efficiency."""
-        if not self.browser:
-            from playwright.async_api import async_playwright
-            self.playwright = await async_playwright().start()
-            self.browser = await self.playwright.chromium.launch(
-                headless=self.headless,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-setuid-sandbox",
-                    "--no-first-run",
-                    "--no-zygote",
-                    "--disable-extensions",
-                    "--disable-component-update",
-                    "--disable-features=Translate,OptimizationHints,MediaRouter",
-                ],
-            )
-            self.own_browser = True
-
-        # Create context with a generic user agent and reduced viewport
-        self.context = await self.browser.new_context(
-            viewport={'width': 1280, 'height': 800},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        )
+        """Initial check to ensure page is ready."""
+        if not self.page:
+            raise ValueError("Page must be provided to AppointmentBot via BrowserManager")
         
-        self.page = await self.context.new_page()
-
-        # ── Resource Interception (Relaxed for Reliability) ──
-        async def intercept_route(route):
-            resource_type = route.request.resource_type
-            url = route.request.url.lower()
-            
-            # Allow: HTML, scripts, stylesheets (essential for many sites), and captcha
-            if resource_type in ["document", "xhr", "fetch", "script", "stylesheet"]:
-                await route.continue_()
-            elif resource_type == "image" and ("captcha" in url or "logo" in url):
-                await route.continue_()
-            else:
-                # Still block fonts and media to save RAM
-                await route.abort()
-
-        await self.page.route("**/*", intercept_route)
+        # Resource blocking is now handled by BrowserManager's context routing
 
     async def close(self):
-        """Clean up context and force garbage collection."""
-        if self.page:
-            try: await self.page.close()
-            except: pass
-        if self.context:
-            try: await self.context.close()
-            except: pass
+        """No-op as BrowserManager manages the lifecycle of the page and context."""
+        pass
+
+    async def ensure_on_start_page(self, base_url: str):
+        """Ensure we are at the start page, navigating or reloading as needed."""
+        try:
+            current_url = self.page.url
+            if base_url.split('?')[0] in current_url:
+                # If we are already on the site, try to reload if we are not on the start page
+                if not await self.page.locator("#CalendarId").is_visible():
+                    print(f"[{self.person_label}] Not on start page, returning to base...")
+                    await self.page.goto(base_url, wait_until="commit")
+                
+                # If still not visible, go to base_url
+                if not await self.page.locator("#CalendarId").is_visible(timeout=5000):
+                    await self.page.goto(base_url, wait_until="commit")
+            else:
+                await self.page.goto(base_url, wait_until="commit")
             
-        if self.browser and self.own_browser:
-            try:
-                await self.browser.close()
-            except Exception:
-                pass
+            await self.page.wait_for_selector("#CalendarId", timeout=30000)
+        except Exception as e:
+            print(f"[{self.person_label}] Failed to ensure start page: {e}")
+            # Force navigation as fallback
+            await self.page.goto(base_url, wait_until="commit")
+            await self.page.wait_for_selector("#CalendarId", timeout=30000)
         
-        # Explicitly clear references to help GC
-        self.page = None
-        self.context = None
-        
-        # Manually trigger garbage collection (crucial for long-running bots)
         gc.collect()
 
     # ── captcha solver  (matches reference script exactly) ────
@@ -129,7 +94,22 @@ class AppointmentBot:
             await asyncio.sleep(1)
 
             img_el = self.page.locator("#Captcha_CaptchaImage")
+            
+            # Ensure image is fully loaded and has non-zero size
+            try:
+                await img_el.wait_for(state="visible", timeout=5000)
+                # Small wait to ensure pixels are rendered
+                await asyncio.sleep(0.5)
+            except:
+                print(f"[{self.person_label}] Captcha image not visible, failing attempt...")
+                return False
+
             img_bytes = await img_el.screenshot()
+            
+            # Basic integrity check for the image (shouldn't be too small)
+            if len(img_bytes) < 500:
+                print(f"[{self.person_label}] Captcha screenshot too small ({len(img_bytes)}B), likely broken image.")
+                return False
 
             # OCR — uses predict() exactly like the reference script
             text = OCR.predict(img_bytes)
@@ -140,6 +120,11 @@ class AppointmentBot:
                 return False
 
             print(f"[{self.person_label}]    OCR: {text}")
+            
+            # BLOCK common placeholder/instruction text misreads
+            if len(text) > 10 or "retype" in text.lower():
+                print(f"[{self.person_label}]    OCR misread placeholder text, ignoring...")
+                return False
 
             # Clear and type (BotDetect JS transforms case via keyup)
             captcha_input = self.page.locator("#CaptchaText")
@@ -163,18 +148,8 @@ class AppointmentBot:
         Optimized for the Cairo office with manual progression.
         """
         try:
-            # Step 1: Navigate to the base URL
-            for attempt in range(3):
-                try:
-                    # 'commit' is the fastest wait state; we'll handle the rest manually
-                    await self.page.goto(base_url, timeout=60000, wait_until="commit")
-                    # Wait for the dropdown specifically
-                    await self.page.wait_for_selector("#CalendarId", timeout=30000)
-                    break
-                except Exception as e:
-                    if attempt == 2: raise
-                    print(f"[{self.person_label}] Page access attempt {attempt + 1} failed, retrying...")
-                    await asyncio.sleep(5)
+            # Step 1: Ensure we are on the start page
+            await self.ensure_on_start_page(base_url)
 
             # Step 2: Select the calendar
             await self.page.select_option("#CalendarId", calendar_id)
@@ -202,8 +177,12 @@ class AppointmentBot:
                     continue
 
             # Step 4: Final verification and slot check
-            # Give the calendar plenty of time to render its table
-            await asyncio.sleep(5)
+            # Give the calendar time to render its table (increased for reliability)
+            try:
+                await self.page.locator('input[name="Start"]').first.wait_for(state="visible", timeout=10000)
+            except:
+                print(f"[{self.person_label}] Wait for slots timed out, checking any presence...")
+                await asyncio.sleep(2)
             
             radios = self.page.locator('input[name="Start"]')
             count = await radios.count()
@@ -279,75 +258,92 @@ class AppointmentBot:
             await self.fill_form(user_data)
 
             for attempt in range(max_attempts):
-                msg = f"\n── Attempt {attempt + 1}/{max_attempts} ──"
-                print(msg)
-                if progress_callback:
-                    await progress_callback(
-                        "captcha_attempt",
-                        {"attempt": attempt + 1, "max": max_attempts},
-                    )
-
-                if await self.solve_captcha():
-                    await self.page.click('input[value="Next"]')
-                    await self.page.wait_for_load_state("networkidle")
-                    await asyncio.sleep(2)
-
-                    # Check if we left the captcha page (success!)
-                    if not await self.page.locator("#CaptchaText").is_visible():
-                        print("\n" + "=" * 50)
-                        print("APPOINTMENT BOOKED SUCCESSFULLY!")
-                        print("=" * 50)
-                        result["success"] = True
-                        result["message"] = "Appointment booked successfully!"
-
-                        # Try to get confirmation details
-                        try:
-                            confirmation = await self.page.locator(
-                                ".confirmation-code, .reference-number"
-                            ).inner_text()
-                            result["details"]["confirmation_code"] = confirmation
-                        except Exception:
-                            pass
-
-                        return result
-
-                    # Check if captcha was accepted but other errors exist
-                    captcha_err = self.page.locator(
-                        "span[data-valmsg-for='CaptchaText'].field-validation-error"
-                    )
-                    if await captcha_err.count() == 0:
-                        print("    CAPTCHA ACCEPTED! But form has other errors:")
-                        result["message"] = "Captcha accepted but form has other errors"
-                        try:
-                            summary = await self.page.locator(
-                                "div.validation-summary-errors"
-                            ).inner_text()
-                            print(f"    {summary}")
-                            result["details"]["errors"] = summary
-                        except Exception:
-                            pass
-                        return result
-
-                    print(f"[{self.person_label}]    Captcha rejected")
+                try:
+                    msg = f"\n── Attempt {attempt + 1}/{max_attempts} ──"
+                    print(msg)
                     if progress_callback:
                         await progress_callback(
-                            "captcha_rejected", {"attempt": attempt + 1}
+                            "captcha_attempt",
+                            {"attempt": attempt + 1, "max": max_attempts},
                         )
 
-                # Reload captcha for next attempt
-                reload_btn = self.page.locator("#Captcha_ReloadLink")
-                if await reload_btn.count() > 0:
-                    await reload_btn.click()
+                    if await self.solve_captcha():
+                        await self.page.click('input[value="Next"]')
+                        await self.page.wait_for_load_state("networkidle")
+                        await asyncio.sleep(2)
+
+                        # Check if we left the captcha page (success!)
+                        if not await self.page.locator("#CaptchaText").is_visible():
+                            print("\n" + "=" * 50)
+                            print("APPOINTMENT BOOKED SUCCESSFULLY!")
+                            print("=" * 50)
+                            result["success"] = True
+                            result["message"] = "Appointment booked successfully!"
+
+                            # Try to get confirmation details
+                            try:
+                                confirmation = await self.page.locator(
+                                    ".confirmation-code, .reference-number"
+                                ).inner_text()
+                                result["details"]["confirmation_code"] = confirmation
+                            except Exception:
+                                pass
+
+                            return result
+
+                        # Check if captcha was accepted but other errors exist
+                        captcha_err = self.page.locator(
+                            "span[data-valmsg-for='CaptchaText'].field-validation-error"
+                        )
+                        if await captcha_err.count() == 0:
+                            print("    CAPTCHA ACCEPTED! But form has other errors:")
+                            result["message"] = "Captcha accepted but form has other errors"
+                            try:
+                                summary = await self.page.locator(
+                                    "div.validation-summary-errors"
+                                ).inner_text()
+                                print(f"    {summary}")
+                                result["details"]["errors"] = summary
+                            except Exception:
+                                pass
+                            return result
+
+                        print(f"[{self.person_label}]    Captcha rejected")
+                        if progress_callback:
+                            await progress_callback(
+                                "captcha_rejected", {"attempt": attempt + 1}
+                            )
+                        
+                        # Page POSTed back, we must re-fill the form so checkboxes (DSGVO) aren't lost
+                        print(f"[{self.person_label}] Re-applying form data...")
+                        await self.fill_form(user_data)
+                        
+                        # No need to click reload link, the reload already generated a new image
+                        continue
+
+                    # If solve_captcha returned False, we didn't click Next. Reload captcha image.
+                    reload_btn = self.page.locator("#Captcha_ReloadLink")
+                    if await reload_btn.count() > 0:
+                        await reload_btn.click(force=True)
+                        await asyncio.sleep(2)
+                        await self.page.wait_for_selector(
+                            "#Captcha_CaptchaImage", state="visible", timeout=10000
+                        )
+                        await asyncio.sleep(1)
+                
+                except Exception as loop_err:
+                    import traceback
+                    traceback.print_exc()
+                    print(f"[{self.person_label}] Error during attempt {attempt+1}: {loop_err}")
                     await asyncio.sleep(2)
-                    await self.page.wait_for_selector(
-                        "#Captcha_CaptchaImage", state="visible", timeout=10000
-                    )
-                    await asyncio.sleep(1)
+                    continue
 
             result["message"] = f"Failed after {max_attempts} attempts"
             return result
 
         except Exception as e:
+            import traceback
+            traceback.print_exc()
             result["message"] = f"Error: {str(e)}"
             return result
 
@@ -388,6 +384,9 @@ class AppointmentBot:
                 traceback.print_exc()
                 print(f"[{self.person_label}] Error on calendar {calendar_id}: {e}")
 
+        # Cleanup before returning
+        import gc
+        gc.collect()
         return {
             "success": False,
             "message": "No appointments available",

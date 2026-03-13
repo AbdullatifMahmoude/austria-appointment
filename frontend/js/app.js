@@ -1,583 +1,437 @@
 const API_BASE = window.location.origin;
-let ws = null;
-let editingPersonId = null;  // track which person is being edited
+let reservationsCache = [];
+let activeMonitors = [];
 
-// Initialize
 document.addEventListener('DOMContentLoaded', () => {
     connectWebSocket();
-    loadCalendars();
-    loadPersons();
-    loadActiveMonitors();
+    loadReservations();
+    loadAllPersons();
 
-    // Form submission
+    document.querySelectorAll('.nav-link').forEach(btn => {
+        btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
     document.getElementById('personForm').addEventListener('submit', handleFormSubmit);
-
-    // Bulletproof Fail-safe: Force single selection for reservation category
-    const calendarContainer = document.getElementById('reservationSelectionContainer');
-    if (calendarContainer) {
-        // Double protection: listen to change AND click
-        const enforceSingle = (e) => {
-            if (e.target.name === 'calendars' && e.target.checked) {
-                const radios = document.getElementsByName('calendars');
-                radios.forEach(radio => {
-                    if (radio !== e.target) radio.checked = false;
-                });
-            }
-        };
-        calendarContainer.addEventListener('change', enforceSingle);
-        calendarContainer.addEventListener('click', enforceSingle);
-    }
 });
 
-// ─── Load calendars from backend ───────────────────────────
-async function loadCalendars() {
-    const container = document.getElementById('reservationSelectionContainer');
-    try {
-        const response = await fetch(`${API_BASE}/calendars`);
-        if (!response.ok) throw new Error('Failed to fetch calendars');
+function switchTab(tabId) {
+    document.querySelectorAll('.nav-link').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
 
-        const calendars = await response.json();
+    const activeNav = document.querySelector(`.nav-link[data-tab="${tabId}"]`);
+    if (activeNav) activeNav.classList.add('active');
+    
+    const activeContent = document.getElementById(`tab-${tabId}`);
+    if (activeContent) activeContent.classList.add('active');
 
-        if (Object.keys(calendars).length === 0) {
-            container.innerHTML = '<p style="color: #666;">No calendars available</p>';
-            return;
-        }
-
-        // Using type="radio" ensures single selection by the browser.
-        // We also use name="calendars" to group them.
-        container.innerHTML = Object.entries(calendars).map(([id, name]) => `
-            <label class="radio-label">
-                <input type="radio" name="calendars" value="${id}" required>
-                <span>${name}</span>
-            </label>
-        `).join('');
-    } catch (error) {
-        console.error('Error loading calendars:', error);
-        container.innerHTML = '<p style="color: #ff4d4d;">Error loading calendars</p>';
-    }
+    if (tabId === 'monitoring') loadReservations();
+    if (tabId === 'clients') loadAllPersons();
+    if (tabId === 'add-person') loadReservationDropdown();
 }
 
-// ─── WebSocket Connection ──────────────────────────────────
+// ─── WebSocket Connectivity ───────────────────────────────
 function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const ws = new WebSocket(wsUrl);
 
     ws.onopen = () => {
-        console.log('WebSocket Connected');
-        updateConnectionStatus(true);
-        showToast('Connected to server', 'success');
+        const stat = document.getElementById('connectionStatus');
+        stat.classList.add('connected');
+        stat.querySelector('span').textContent = 'Protocol Synced';
     };
 
     ws.onmessage = (event) => {
         const data = JSON.parse(event.data);
-        handleWebSocketMessage(data);
+        handleWSUpdate(data);
     };
 
     ws.onclose = () => {
-        console.log('WebSocket Disconnected');
-        updateConnectionStatus(false);
-        setTimeout(connectWebSocket, 3000);
-    };
-
-    ws.onerror = (error) => {
-        console.error('WebSocket Error:', error);
+        const stat = document.getElementById('connectionStatus');
+        stat.classList.remove('connected');
+        stat.querySelector('span').textContent = 'Protocol Link Lost';
+        setTimeout(connectWebSocket, 5000);
     };
 }
 
-function updateConnectionStatus(connected) {
-    const statusEl = document.getElementById('connectionStatus');
-    const dot = statusEl.querySelector('.status-dot');
-    const text = statusEl.querySelector('span:last-child');
+function handleWSUpdate(data) {
+    const logTypes = ['log', 'checking', 'found', 'booked', 'appointment_booked', 'error', 'no_slots', 'captcha_attempt', 'captcha_rejected'];
+    if (logTypes.includes(data.type)) {
+        addLogEntry(data);
+    }
 
-    if (connected) {
-        dot.classList.add('connected');
-        text.textContent = 'Connected';
-    } else {
-        dot.classList.remove('connected');
-        text.textContent = 'Disconnected';
+    if (data.type === 'appointment_booked') {
+        showToast(`CRITICAL SUCCESS: Appointment Secured for ${data.data?.person_name}`, 'success');
+        loadReservations();
+        loadAllPersons();
+    }
+
+    if (data.type === 'monitoring_started' || data.type === 'monitoring_stopped') {
+        loadReservations();
     }
 }
 
-function handleWebSocketMessage(data) {
-    console.log('WS Message:', data);
+// ─── Operation Logic ─────────────────────────────────────
+async function loadReservations() {
+    try {
+        const [resRes, monRes] = await Promise.all([
+            fetch(`${API_BASE}/reservations/`),
+            fetch(`${API_BASE}/monitors/active`)
+        ]);
 
-    switch (data.type) {
-        case 'log':
-        case 'checking':
-        case 'found':
-        case 'booked':
-        case 'error':
-        case 'no_slots':
-        case 'captcha_attempt':
-        case 'captcha_rejected':
-            addLogEntry(data);
-            break;
+        reservationsCache = await resRes.json();
+        const monData = await monRes.json();
+        activeMonitors = monData.active_monitors || [];
 
-        case 'appointment_booked':
-            showToast(`🎉 Appointment booked for Person #${data.person_id}!`, 'success');
-            loadPersons();
-            loadActiveMonitors();
-            break;
-
-        case 'monitoring_started':
-            showToast(`Monitoring started for Person #${data.person_id}`, 'info');
-            loadActiveMonitors();
-            loadPersons();
-            break;
-
-        case 'monitoring_stopped':
-            showToast(`Monitoring stopped for Person #${data.person_id}`, 'info');
-            loadActiveMonitors();
-            loadPersons();
-            break;
+        renderReservations();
+        loadReservationDropdown();
+    } catch (e) {
+        console.error('Data Sync Error', e);
     }
 }
 
-// ─── Enhanced Log Messages ─────────────────────────────────
-function getLogMessage(data) {
-    switch (data.type) {
-        case 'checking':
-            return `Checking reservation ${data.data?.calendar_id || ''}...`;
-        case 'found':
-            return `✅ Appointment slot found in reservation ${data.data?.calendar_id || ''}!`;
-        case 'booked':
-            return `🎉 Appointment booked successfully!`;
-        case 'no_slots':
-            return `No appointments available`;
-        case 'captcha_attempt':
-            return `Captcha attempt ${data.data?.attempt || '?'}/${data.data?.max || '50'}`;
-        case 'captcha_rejected':
-            return `Captcha rejected (attempt ${data.data?.attempt || '?'})`;
-        case 'error':
-            return `Error: ${data.data?.message || 'Unknown error'}`;
-        case 'log':
-            return data.data?.message || 'Log entry';
-        default:
-            return data.data?.message || JSON.stringify(data.data);
+function renderReservations() {
+    const grid = document.getElementById('reservationsGrid');
+    if (!grid) return;
+
+    if (reservationsCache.length === 0) {
+        grid.innerHTML = '<div style="padding: 60px; text-align: center; color: var(--text-dim); grid-column: 1/-1;"><p>No operation categories identified in matrix.</p></div>';
+        return;
+    }
+
+    grid.innerHTML = reservationsCache.map(r => {
+        const isRunning = activeMonitors.includes(r.id);
+        const statusText = isRunning ? 'SCAN ACTIVE' : (r.pending_count > 0 ? 'READY' : 'IDLE');
+        
+        return `
+        <div class="res-card">
+            <div class="res-card-head">
+                <div class="res-info">
+                    <h3>${r.name}</h3>
+                    <div class="res-id">CID: ${r.calendar_id}</div>
+                </div>
+                <span class="res-badge ${isRunning ? 'running' : 'stopped'}">
+                    ${statusText}
+                </span>
+            </div>
+            
+            <div class="res-stats">
+                <div>
+                    <span class="stat-label">Identified</span>
+                    <span class="stat-val">${r.person_count}</span>
+                </div>
+                <div>
+                    <span class="stat-label">In Queue</span>
+                    <span class="stat-val">${r.pending_count}</span>
+                </div>
+            </div>
+
+            <div class="res-queue-section" id="queue-${r.id}" style="max-height: 200px; overflow-y: auto; background: rgba(0,0,0,0.2); padding: 5px;">
+                <p style="padding: 10px; font-size: 11px; color: var(--text-muted);">Synchronizing local queue...</p>
+            </div>
+
+            <div class="res-actions">
+                ${isRunning
+                    ? `<button class="btn btn-danger btn-block" onclick="stopReservationBot(${r.id})">TERMINATE LOOP</button>`
+                    : `<button class="btn btn-primary btn-block" onclick="startReservationBot(${r.id})" ${r.pending_count === 0 ? 'disabled' : ''}>INITIALIZE LOOP</button>`
+                }
+                <button class="btn btn-outline" style="width: 50px;" onclick="switchTab('add-person'); document.getElementById('reservationDropdown').value='${r.id}';" title="Assign Target">👤+</button>
+            </div>
+        </div>
+        `;
+    }).join('');
+
+    reservationsCache.forEach(r => loadQueue(r.id));
+}
+
+async function loadQueue(reservationId) {
+    try {
+        const response = await fetch(`${API_BASE}/reservations/${reservationId}/queue`);
+        const persons = await response.json();
+        renderQueue(reservationId, persons);
+    } catch (e) {
+        console.error(`Queue load error for ${reservationId}`, e);
     }
 }
 
-function getLogIcon(type) {
-    switch (type) {
-        case 'checking':    return '🔍';
-        case 'found':       return '✅';
-        case 'booked':      return '🎉';
-        case 'no_slots':    return '⏳';
-        case 'captcha_attempt':  return '🔐';
-        case 'captcha_rejected': return '❌';
-        case 'error':       return '⚠️';
-        case 'log':         return '📋';
-        default:            return '📌';
+function renderQueue(reservationId, persons) {
+    const wrapper = document.getElementById(`queue-${reservationId}`);
+    if (!wrapper) return;
+
+    if (persons.length === 0) {
+        wrapper.innerHTML = '<p style="padding: 15px; font-size: 12px; color: var(--text-muted); text-align: center;">No targets in this sector.</p>';
+        return;
     }
+
+    const isRunning = activeMonitors.includes(reservationId);
+
+    wrapper.innerHTML = `
+        <table style="width: 100%; border-collapse: collapse;">
+            <tbody>
+                ${persons.map((p, idx) => {
+                    const isActive = p.status === 'in_progress';
+                    return `
+                    <tr style="border-bottom: 1px solid var(--glass-border);">
+                        <td style="padding: 8px;"><div class="q-pos ${isActive ? 'active' : ''}">${p.queue_position}</div></td>
+                        <td style="padding: 8px;">
+                            <div style="font-size: 13px; font-weight: 700;">${p.firstname} ${p.lastname}</div>
+                            <div style="font-size: 10px; color: var(--text-dim); font-family: monospace;">${p.traveldocument_number}</div>
+                        </td>
+                        <td style="padding: 8px; text-align: right;">
+                            <div class="queue-actions">
+                                <button class="queue-btn" onclick="movePersonUp(${reservationId}, ${idx}, ${JSON.stringify(persons.map(pp => pp.id)).replace(/"/g, '&quot;')})" 
+                                    ${idx === 0 || p.status !== 'pending' ? 'disabled' : ''}>↑</button>
+                                <button class="queue-btn" onclick="resetPersonStatus(${p.id})" title="Reset to Pending" ${p.status === 'pending' ? 'disabled' : ''}>↻</button>
+                                <button class="queue-btn" onclick="editPerson(${p.id})" ${isRunning ? 'disabled' : ''}>✏</button>
+                            </div>
+                        </td>
+                    </tr>
+                    `;
+                }).join('')}
+            </tbody>
+        </table>
+    `;
 }
 
+// ─── Intelligence Feed ────────────────────────────────────
 function addLogEntry(data) {
     const container = document.getElementById('logsContainer');
     if (!container) return;
 
-    const row = document.createElement('tr');
-    row.className = `log-entry-row log-type-${data.type}`;
-
+    const row = document.createElement('div');
+    row.className = 'log-row';
     const time = new Date().toLocaleTimeString('en-US', { hour12: false });
-    const icon = getLogIcon(data.type);
-    const message = getLogMessage(data);
+    
+    const res = reservationsCache.find(r => r.id === data.reservation_id);
+    const resName = res ? (res.name.length > 20 ? res.name.substring(0, 17) + '...' : res.name) : 'SYSTEM';
+    const pName = data.data?.person_name || 'Protocol';
+    
+    let msg = data.data?.message || 'Action in progress...';
+    if (data.type === 'checking') msg = 'Scanning for available appointments...';
+    if (data.type === 'no_slots') msg = 'Scan complete: No slots available at this moment.';
+    if (data.type === 'found') msg = '✅ APPOINTMENT SPOT DETECTED - Initiating booking flow!';
+    if (data.type === 'error') msg = `🚨 ERROR: ${msg}`;
+    if (data.type === 'captcha_attempt') msg = `🤖 Solving CAPTCHA (Attempt ${data.data?.attempt} of ${data.data?.max})...`;
+    if (data.type === 'captcha_rejected') msg = `❌ CAPTCHA rejected (Attempt ${data.data?.attempt}), requesting new image...`;
+    if (data.type === 'appointment_booked' || data.type === 'booked') msg = `🎉 SUCCESS! Appointment confirmed. Code: ${data.data?.confirmation_code || 'N/A'}`;
 
     row.innerHTML = `
-        <td class="log-time">${time}</td>
-        <td class="log-icon">${icon}</td>
-        <td class="log-person-cell">Person #${data.person_id}</td>
-        <td class="log-message">${message}</td>
+        <div class="log-time">${time}</div>
+        <div style="font-size: 10px; opacity: 0.6;">⚡</div>
+        <div class="log-res">${resName}</div>
+        <div class="log-person">${pName}</div>
+        <div class="log-msg">${msg}</div>
     `;
 
     container.insertBefore(row, container.firstChild);
-
-    // Keep only last 100 logs in global container
-    while (container.children.length > 100) {
-        container.removeChild(container.lastChild);
-    }
-
-    // Also add to per-person table
-    addLogToPersonTable(data.person_id, {
-        timestamp: new Date().toISOString(),
-        status: data.type,
-        message: message
-    });
+    if (container.children.length > 200) container.removeChild(container.lastChild);
 }
 
-function addLogToPersonTable(personId, logData) {
-    const containers = document.querySelectorAll(`.person-logs-tbody-${personId}`);
-    if (containers.length === 0) return;
-
-    const icon = getLogIcon(logData.status);
-    const time = logData.timestamp ? new Date(logData.timestamp).toLocaleTimeString('en-US', { hour12: false }) : '';
-
-    containers.forEach(container => {
-        const row = document.createElement('tr');
-        row.className = `log-type-${logData.status}`;
-        row.innerHTML = `
-            <td class="log-time">${time}</td>
-            <td class="log-icon">${icon}</td>
-            <td class="log-message">${logData.message}</td>
-        `;
-        container.insertBefore(row, container.firstChild);
-
-        // Keep only last 20 logs in card
-        while (container.children.length > 20) {
-            container.removeChild(container.lastChild);
-        }
-    });
-}
-
-async function fetchAndRenderPersonLogs(personId) {
+// ─── Database Operations ──────────────────────────────────
+async function loadAllPersons() {
     try {
-        const response = await fetch(`${API_BASE}/persons/${personId}/logs?limit=10`);
-        if (!response.ok) return;
-        const logs = await response.json();
+        const res = await fetch(`${API_BASE}/persons/`);
+        const persons = await res.json();
+        const container = document.getElementById('allPersonsTable');
+        if (!container) return;
         
-        // Render logs in reverse order (oldest first then prepended) or just clear and render
-        const containers = document.querySelectorAll(`.person-logs-tbody-${personId}`);
-        containers.forEach(container => {
-            container.innerHTML = '';
-            // Backend returns newest first, so we loop and append? 
-            // Actually addLogToPersonTable prepends, so we should reverse logs to prepend them in order or just loop and append.
-            logs.forEach(log => {
-                const icon = getLogIcon(log.status);
-                const time = new Date(log.timestamp).toLocaleTimeString('en-US', { hour12: false });
-                const row = document.createElement('tr');
-                row.className = `log-type-${log.status}`;
-                row.innerHTML = `
-                    <td class="log-time">${time}</td>
-                    <td class="log-icon">${icon}</td>
-                    <td class="log-message">${log.message}</td>
-                `;
-                container.appendChild(row);
-            });
+        if (persons.length === 0) {
+            container.innerHTML = '<p style="text-align:center; padding:60px; color:var(--text-dim);">Central registry is empty.</p>';
+            return;
+        }
+
+        container.innerHTML = `
+            <div class="table-container">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>IDENTIFIER</th>
+                            <th>REGISTRY NODE</th>
+                            <th>PROTOCOL STATUS</th>
+                            <th>ADMIN</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${persons.map(p => `
+                        <tr>
+                            <td>
+                                <div style="font-weight:800; color:#fff;">${p.firstname} ${p.lastname}</div>
+                                <div style="font-size:11px; color:var(--text-muted); font-family: 'JetBrains Mono';">${p.traveldocument_number} — ${p.email}</div>
+                            </td>
+                            <td>${reservationsCache.find(r => r.id === p.reservation_id)?.name || 'UNASSIGNED'}</td>
+                            <td><span class="q-status status-${p.status}">${p.status.toUpperCase()}</span></td>
+                            <td>
+                                <div class="queue-actions">
+                                    <button class="queue-btn" onclick="resetPersonStatus(${p.id})" title="Reset to Pending" ${p.status === 'pending' ? 'disabled' : ''}>↻</button>
+                                    <button class="queue-btn" onclick="editPerson(${p.id})">✏</button>
+                                    <button class="queue-btn btn-danger" onclick="removePerson(${p.id})" style="background: rgba(244,63,94,0.1); color: var(--accent); border-color: rgba(244,63,94,0.2);">✕</button>
+                                </div>
+                            </td>
+                        </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </div>
+        `;
+    } catch (e) { console.error('Registry sync error', e); }
+}
+
+async function startReservationBot(id) {
+    try {
+        const res = await fetch(`${API_BASE}/reservations/${id}/start`, { method: 'POST' });
+        if (res.ok) {
+            showToast('Protocol Link Established', 'success');
+            loadReservations();
+        } else {
+            const err = await res.json();
+            showToast(`ACCESS DENIED: ${err.detail}`, 'error');
+        }
+    } catch (e) { showToast('Link Error', 'error'); }
+}
+
+async function stopReservationBot(id) {
+    try {
+        await fetch(`${API_BASE}/reservations/${id}/stop`, { method: 'POST' });
+        showToast('Protocol Link Severed', 'info');
+        loadReservations();
+    } catch (e) { showToast('Link Error', 'error'); }
+}
+
+async function resetPersonStatus(id) {
+    try {
+        const res = await fetch(`${API_BASE}/persons/${id}/reset-status`, { method: 'POST' });
+        if (res.ok) {
+            showToast('Target Re-Synchronized', 'success');
+            loadReservations();
+            loadAllPersons();
+        }
+    } catch (e) { showToast('Sync Error', 'error'); }
+}
+
+async function removePerson(id) {
+    if (!confirm('ERASE target from registry?')) return;
+    try {
+        await fetch(`${API_BASE}/persons/${id}`, { method: 'DELETE' });
+        showToast('Record Purged', 'info');
+        loadReservations();
+        loadAllPersons();
+    } catch (e) { showToast('Erasure Failure', 'error'); }
+}
+
+async function movePersonUp(reservationId, index, personIds) {
+    if (index <= 0) return;
+    const ids = [...personIds];
+    [ids[index - 1], ids[index]] = [ids[index], ids[index - 1]];
+    try {
+        const res = await fetch(`${API_BASE}/reservations/${reservationId}/reorder`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ person_ids: ids })
         });
-    } catch (error) {
-        console.error(`Error fetching logs for person ${personId}:`, error);
-    }
+        if (res.ok) loadQueue(reservationId);
+    } catch (e) { console.error('Priority shift error', e); }
 }
 
-// ─── Date Formatting ───────────────────────────────────────
-function formatDateToBackend(dateString) {
-    if (!dateString) return "";
-    const [year, month, day] = dateString.split('-');
-    return `${day}/${month}/${year}`;
-}
-
-function formatDateToInput(dateString) {
-    // Convert DD/MM/YYYY to YYYY-MM-DD for <input type="date">
-    if (!dateString || !dateString.includes('/')) return "";
-    const [day, month, year] = dateString.split('/');
-    return `${year}-${month}-${day}`;
-}
-
-// ─── Form Submit (Create or Update) ────────────────────────
 async function handleFormSubmit(e) {
     e.preventDefault();
-
-    const formData = new FormData(e.target);
-    const selectedCalendar = formData.get('calendars');
-    const calendars = selectedCalendar ? [selectedCalendar] : [];
-
-    if (calendars.length === 0) {
-        showToast('⚠️ Please select a reservation category', 'error');
-        return;
-    }
-
-    const personData = {
-        lastname: formData.get('lastname'),
-        firstname: formData.get('firstname'),
-        date_of_birth: formatDateToBackend(formData.get('date_of_birth')),
-        sex: formData.get('sex'),
-        email: formData.get('email'),
-        telephone: formData.get('telephone'),
-        street: formData.get('street'),
-        postcode: formData.get('postcode'),
-        city: formData.get('city'),
-        country: formData.get('country'),
-        lastname_at_birth: formData.get('lastname_at_birth'),
-        nationality_at_birth: formData.get('nationality_at_birth'),
-        country_of_birth: formData.get('country_of_birth'),
-        place_of_birth: formData.get('place_of_birth'),
-        nationality_for_application: formData.get('nationality_for_application'),
-        traveldocument_number: formData.get('traveldocument_number'),
-        traveldocument_date_of_issue: formatDateToBackend(formData.get('traveldocument_date_of_issue')),
-        traveldocument_valid_until: formatDateToBackend(formData.get('traveldocument_valid_until')),
-        traveldocument_issuing_authority: formData.get('traveldocument_issuing_authority'),
-        selected_calendars: calendars,
-    };
+    const fd = new FormData(e.target);
+    const data = {};
+    fd.forEach((v, k) => {
+        // Correctly identify all date fields (Birth, Issue, Expiration/Until)
+        if (k.includes('date') || k.includes('until')) {
+            data[k] = formatDateToBackend(v);
+        }
+        else if (k === 'reservation_id') {
+            data[k] = parseInt(v);
+        }
+        else {
+            // Keep as string (including 'sex' which requires regex "1" or "2")
+            data[k] = v;
+        }
+    });
 
     try {
-        let response;
-
-        if (editingPersonId) {
-            // UPDATE existing person
-            response = await fetch(`${API_BASE}/persons/${editingPersonId}`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(personData)
-            });
+        const url = editingPersonId ? `${API_BASE}/persons/${editingPersonId}` : `${API_BASE}/persons/`;
+        const method = editingPersonId ? 'PUT' : 'POST';
+        const res = await fetch(url, {
+            method: method,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(data)
+        });
+        if (res.ok) {
+            showToast(editingPersonId ? 'Database Synchronized' : 'Target Identified', 'success');
+            if (editingPersonId) cancelEdit();
+            else e.target.reset();
+            switchTab('monitoring');
         } else {
-            // CREATE new person
-            personData.is_active = true;
-            response = await fetch(`${API_BASE}/persons/`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(personData)
-            });
+            const err = await res.json();
+            showToast(`Sync Error: ${err.detail?.[0]?.msg || err.detail}`, 'error');
         }
-
-        if (response.ok) {
-            if (editingPersonId) {
-                showToast('✅ Person updated successfully', 'success');
-                cancelEdit();
-            } else {
-                showToast('✅ Person added & monitoring started', 'success');
-            }
-            e.target.reset();
-            loadPersons();
-            loadActiveMonitors();
-        } else {
-            const error = await response.json();
-            showToast(`❌ Error: ${Array.isArray(error.detail) ? error.detail[0].msg : error.detail}`, 'error');
-        }
-    } catch (error) {
-        showToast(`❌ Connection error: ${error.message}`, 'error');
-    }
+    } catch (e) { showToast('Network Error', 'error'); }
 }
 
-// ─── Edit Person ───────────────────────────────────────────
-async function editPerson(personId) {
+let editingPersonId = null;
+async function editPerson(id) {
     try {
-        const response = await fetch(`${API_BASE}/persons/${personId}`);
-        const person = await response.json();
-
-        editingPersonId = personId;
-
-        // Fill the form with person data
+        const res = await fetch(`${API_BASE}/persons/${id}`);
+        const p = await res.json();
+        editingPersonId = id;
+        switchTab('add-person');
+        
         const form = document.getElementById('personForm');
-        form.querySelector('[name="lastname"]').value = person.lastname || '';
-        form.querySelector('[name="firstname"]').value = person.firstname || '';
-        form.querySelector('[name="date_of_birth"]').value = formatDateToInput(person.date_of_birth) || '';
-        form.querySelector('[name="sex"]').value = person.sex || '1';
-        form.querySelector('[name="email"]').value = person.email || '';
-        form.querySelector('[name="telephone"]').value = person.telephone || '';
-        form.querySelector('[name="street"]').value = person.street || '';
-        form.querySelector('[name="postcode"]').value = person.postcode || '';
-        form.querySelector('[name="city"]').value = person.city || '';
-        form.querySelector('[name="country"]').value = person.country || '65';
-        form.querySelector('[name="lastname_at_birth"]').value = person.lastname_at_birth || '';
-        form.querySelector('[name="nationality_at_birth"]').value = person.nationality_at_birth || '71';
-        form.querySelector('[name="country_of_birth"]').value = person.country_of_birth || '71';
-        form.querySelector('[name="place_of_birth"]').value = person.place_of_birth || '';
-        form.querySelector('[name="nationality_for_application"]').value = person.nationality_for_application || '71';
-        form.querySelector('[name="traveldocument_number"]').value = person.traveldocument_number || '';
-        form.querySelector('[name="traveldocument_date_of_issue"]').value = formatDateToInput(person.traveldocument_date_of_issue) || '';
-        form.querySelector('[name="traveldocument_valid_until"]').value = formatDateToInput(person.traveldocument_valid_until) || '';
-        form.querySelector('[name="traveldocument_issuing_authority"]').value = person.traveldocument_issuing_authority || '71';
-
-        // Check the correct calendar radio
-        const inputs = form.querySelectorAll('[name="calendars"]');
-        inputs.forEach(input => {
-            input.checked = (person.selected_calendars || []).includes(input.value);
+        Object.keys(p).forEach(k => {
+            const field = form.querySelector(`[name="${k}"]`);
+            if (field) {
+                field.value = (k.includes('date') || k.includes('until')) ? formatDateToInput(p[k]) : p[k];
+            }
         });
-
-        // Update form UI to show edit mode
-        document.getElementById('formTitle').textContent = `✏️ Edit Person: ${person.firstname} ${person.lastname}`;
-        document.getElementById('submitBtn').textContent = '💾 Update Person';
-
-        // Show cancel button
-        document.getElementById('cancelEditBtn').style.display = 'inline-flex';
-
-        // Scroll to form
-        form.scrollIntoView({ behavior: 'smooth' });
-
-        showToast(`Editing ${person.firstname} ${person.lastname}`, 'info');
-    } catch (error) {
-        showToast('Error loading person data', 'error');
-    }
+        
+        document.getElementById('formTitle').textContent = `✏️ Adjust Target: ${p.firstname}`;
+        document.getElementById('submitBtn').textContent = '🛡️ Sychronize Changes';
+        document.getElementById('cancelEditBtn').style.display = 'block';
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+    } catch (e) { showToast('Recovery Error', 'error'); }
 }
 
 function cancelEdit() {
     editingPersonId = null;
     document.getElementById('personForm').reset();
-    document.getElementById('formTitle').textContent = '➕ Add New Person';
-    document.getElementById('submitBtn').textContent = '💾 Save & Start Monitoring';
+    document.getElementById('formTitle').textContent = '👤 Register New Target';
+    document.getElementById('submitBtn').textContent = '🛡️ Synchronize Target to Matrix';
     document.getElementById('cancelEditBtn').style.display = 'none';
 }
 
-// ─── Load & Render ─────────────────────────────────────────
-async function loadPersons() {
-    try {
-        const response = await fetch(`${API_BASE}/persons/`);
-        const persons = await response.json();
-        renderPersons(persons);
-    } catch (error) {
-        console.error('Error loading persons:', error);
-    }
-}
-
-async function loadActiveMonitors() {
-    try {
-        const [monitorsRes, personsRes] = await Promise.all([
-            fetch(`${API_BASE}/monitors/active`),
-            fetch(`${API_BASE}/persons/active`)
-        ]);
-
-        const monitors = await monitorsRes.json();
-        const persons = await personsRes.json();
-
-        renderActiveMonitors(monitors.active_monitors, persons);
-    } catch (error) {
-        console.error('Error loading monitors:', error);
-    }
-}
-
-async function toggleMonitoring(personId, currentlyActive) {
-    const endpoint = currentlyActive ? 'stop' : 'start';
-
-    try {
-        const response = await fetch(`${API_BASE}/monitors/${personId}/${endpoint}`, {
-            method: 'POST'
-        });
-
-        if (response.ok) {
-            showToast(currentlyActive ? 'Monitoring stopped' : 'Monitoring started', 'info');
-            loadActiveMonitors();
-            loadPersons();
-        } else {
-            const err = await response.json();
-            showToast(`Error: ${err.detail || 'Unknown'}`, 'error');
-        }
-    } catch (error) {
-        showToast('Error changing monitoring status', 'error');
-    }
-}
-
-async function deletePerson(personId) {
-    if (!confirm('Are you sure you want to delete this person?')) return;
-
-    try {
-        const response = await fetch(`${API_BASE}/persons/${personId}`, {
-            method: 'DELETE'
-        });
-
-        if (response.ok) {
-            showToast('Person deleted successfully', 'success');
-            loadPersons();
-            loadActiveMonitors();
-        }
-    } catch (error) {
-        showToast('Error deleting person', 'error');
-    }
-}
-
-// ─── Rendering ─────────────────────────────────────────────
-function renderPersons(persons) {
-    const container = document.getElementById('personsList');
-
-    if (persons.length === 0) {
-        container.innerHTML = '<p style="text-align: center; color: #999;">No persons registered yet</p>';
-        return;
-    }
-
-    container.innerHTML = persons.map(person => {
-        const isMonitoring = person.is_active;
-        return `
-        <div class="person-card ${isMonitoring ? 'card-active' : ''}" data-person-id="${person.id}">
-            <div class="card-header">
-                <span class="card-title">${person.firstname} ${person.lastname}</span>
-                <span class="card-status ${isMonitoring ? 'status-monitoring' : 'status-stopped'}">
-                    ${isMonitoring ? '🟢 Monitoring' : '🔴 Stopped'}
-                </span>
-            </div>
-            <div class="card-body">
-                <div>📧 ${person.email}</div>
-                <div>🛂 ${person.traveldocument_number}</div>
-                <div>📅 Reservations: ${person.selected_calendars?.join(', ') || 'None'}</div>
-                
-                <div class="person-logs-section">
-                    <h4>Activity Log</h4>
-                    <div class="person-logs-table-wrapper">
-                        <table class="person-logs-table">
-                            <tbody class="person-logs-tbody-${person.id}">
-                                <!-- Person logs -->
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-            <div class="card-actions">
-                <button class="btn ${isMonitoring ? 'btn-danger' : 'btn-success'}" 
-                        onclick="toggleMonitoring(${person.id}, ${isMonitoring})">
-                    ${isMonitoring ? '⏹ Stop' : '▶️ Start'}
-                </button>
-                <button class="btn btn-primary" 
-                        onclick="editPerson(${person.id})"
-                        ${isMonitoring ? 'disabled title="Stop monitoring first to edit"' : ''}>
-                    ✏️ Edit
-                </button>
-                <button class="btn btn-danger" onclick="deletePerson(${person.id})">
-                    🗑 Delete
-                </button>
-            </div>
-        </div>
-    `;
-    }).join('');
-
-    // Fetch logs for each person
-    persons.forEach(person => fetchAndRenderPersonLogs(person.id));
-}
-
-function renderActiveMonitors(activeIds, activePersons) {
-    const container = document.getElementById('activeMonitors');
-
-    if (activeIds.length === 0) {
-        container.innerHTML = '<p style="text-align: center; color: #999;">No active monitors</p>';
-        return;
-    }
-
-    container.innerHTML = activePersons.map(person => `
-        <div class="monitor-card active" data-person-id="${person.id}">
-            <div class="card-header">
-                <span class="card-title">${person.firstname} ${person.lastname}</span>
-                <span class="card-status status-monitoring">Monitoring...</span>
-            </div>
-            <div class="card-body">
-                <div>🔍 Searching: ${person.selected_calendars?.join(', ')}</div>
-                <div>⏱ Last update: ${new Date().toLocaleTimeString('en-US', { hour12: false })}</div>
-                
-                <div class="person-logs-section">
-                    <h4>Recent Activity</h4>
-                    <div class="person-logs-table-wrapper">
-                        <table class="person-logs-table">
-                            <tbody class="person-logs-tbody-${person.id}">
-                                <!-- Real-time person logs -->
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
-            <div class="card-actions">
-                <button class="btn btn-danger" onclick="toggleMonitoring(${person.id}, true)">
-                    ⏹ Stop Monitoring
-                </button>
-            </div>
-        </div>
-    `).join('');
-
-    // Fetch logs for active persons too
-    activePersons.forEach(person => fetchAndRenderPersonLogs(person.id));
-}
-
-// ─── Toast Notifications ───────────────────────────────────
-function showToast(message, type = 'info') {
-    const toast = document.getElementById('toast');
-    toast.textContent = message;
-    toast.className = `toast ${type} show`;
-
+// ─── Utilities ─────────────────────────────────────────────
+function showToast(m, t = 'info') {
+    const c = document.getElementById('toastContainer');
+    const toast = document.createElement('div');
+    toast.className = `toast ${t}`;
+    const icon = t === 'success' ? '🛡️' : (t === 'error' ? '🚫' : '📡');
+    toast.innerHTML = `<span style="font-size:20px;">${icon}</span> <span>${m}</span>`;
+    c.appendChild(toast);
     setTimeout(() => {
-        toast.classList.remove('show');
-    }, 3000);
+        toast.style.transform = 'translateX(120%)';
+        setTimeout(() => toast.remove(), 400);
+    }, 4000);
+}
+
+function formatDateToBackend(d) {
+    if (!d) return "";
+    const [y, m, day] = d.split('-');
+    return `${day}/${m}/${y}`;
+}
+
+function formatDateToInput(d) {
+    if (!d || !d.includes('/')) return "";
+    const [day, m, y] = d.split('/');
+    return `${y}-${m}-${day}`;
+}
+
+async function loadReservationDropdown() {
+    const d = document.getElementById('reservationDropdown');
+    if (!d) return;
+    const current = d.value;
+    d.innerHTML = '<option value="">-- No Category Locked --</option>' + 
+        reservationsCache.map(r => `<option value="${r.id}">${r.name}</option>`).join('');
+    if (current) d.value = current;
 }

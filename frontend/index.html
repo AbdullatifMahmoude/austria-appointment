@@ -1,178 +1,211 @@
 <!DOCTYPE html>
-<html lang="en" dir="ltr">
+<html lang="en">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Austria Embassy Appointment Bot</title>
-    <link rel="stylesheet" href="css/style.css">
+    <title>Sovereign | Austria Appointment Operations</title>
+    <meta name="description" content="Premium appointment booking intelligence.">
+    <!-- CSS - Ensure path is correct -->
+    <link rel="stylesheet" href="css/style.css?v=2026.1">
 </head>
 
 <body>
     <div class="container">
+        <!-- ─── Superior Header ─────────────────────────────────── -->
         <header>
-            <h1>🤖 Austria Embassy Appointment Bot</h1>
-            <div class="connection-status" id="connectionStatus">
-                <span class="status-dot"></span>
-                <span>Disconnected</span>
+            <div class="brand">
+                <h1>🇦🇹 Sovereign Intelligence</h1>
+            </div>
+            
+            <div class="connection-pill" id="connectionStatus">
+                <div class="status-indicator"></div>
+                <span>Syncing Protocol...</span>
             </div>
         </header>
 
+        <!-- ─── Operation Navigation ─────────────────────────────── -->
+        <nav class="dashboard-nav">
+            <button class="nav-link active" data-tab="monitoring">
+                📡 Operations
+            </button>
+            <button class="nav-link" data-tab="add-person">
+                👤 Add Target
+            </button>
+            <button class="nav-link" data-tab="clients">
+                📊 Registry
+            </button>
+            <button class="nav-link" data-tab="live-logs">
+                📟 System Feed
+            </button>
+        </nav>
+
         <main>
-            <!-- Add / Edit Person Form -->
-            <section class="form-section">
-                <h2 id="formTitle">➕ Add New Person</h2>
-                <form id="personForm">
-                    <div class="form-grid">
-                        <!-- Personal Info -->
-                        <div class="form-group">
-                            <label>Last Name *</label>
-                            <input type="text" name="lastname" required>
+            <!-- ─── Tab: Operations ────────────────────────────────── -->
+            <div class="tab-content active" id="tab-monitoring">
+                <div class="section-card">
+                    <div class="section-title">
+                        <span>📡</span> Active Operation Segments
+                    </div>
+                    <div class="reservations-grid" id="reservationsGrid">
+                        <!-- Content injected via JS -->
+                        <div style="padding: 60px; text-align: center; color: var(--text-dim); grid-column: 1/-1;">
+                            <p>Initializing Operation Matrix...</p>
                         </div>
-                        <div class="form-group">
-                            <label>First Name *</label>
-                            <input type="text" name="firstname" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Date of Birth *</label>
-                            <input type="date" name="date_of_birth" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Sex *</label>
-                            <select name="sex" required>
-                                <option value="1">Male</option>
-                                <option value="2">Female</option>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ─── Tab: Add Target ────────────────────────────────── -->
+            <div class="tab-content" id="tab-add-person">
+                <div class="section-card">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 40px;">
+                        <h2 class="section-title" id="formTitle">👤 Register New Target</h2>
+                        <button type="button" class="btn btn-outline" id="cancelEditBtn" style="display: none;" onclick="cancelEdit()">Abort Adjustment</button>
+                    </div>
+                    
+                    <form id="personForm">
+                        <div style="background: rgba(0,0,0,0.2); padding: 32px; border-radius: 24px; border: 1px solid var(--glass-border); margin-bottom: 40px;">
+                            <label style="display: block; font-size: 14px; font-weight: 700; margin-bottom: 12px; color: var(--text-dim);">SELECT TARGET CATEGORY</label>
+                            <select name="reservation_id" id="reservationDropdown" required style="width: 100%; height: 50px;">
+                                <option value="">-- No Category Locked --</option>
                             </select>
                         </div>
 
-                        <!-- Contact Info -->
-                        <div class="form-group">
-                            <label>Email *</label>
-                            <input type="email" name="email" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Phone Number *</label>
-                            <input type="text" name="telephone" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Street *</label>
-                            <input type="text" name="street" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Postcode *</label>
-                            <input type="text" name="postcode" required>
-                        </div>
-                        <div class="form-group">
-                            <label>City *</label>
-                            <input type="text" name="city" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Country (code) *</label>
-                            <input type="text" name="country" value="65" required>
-                            <small>65 = Egypt</small>
+                        <div class="form-grid">
+                            <div class="field-group-title">Bio-Identity Records</div>
+                            <div class="field">
+                                <label>First Name</label>
+                                <input type="text" name="firstname" placeholder="Given Name" required>
+                            </div>
+                            <div class="field">
+                                <label>Last Name</label>
+                                <input type="text" name="lastname" placeholder="Surname" required>
+                            </div>
+                            <div class="field">
+                                <label>Date of Birth</label>
+                                <input type="date" name="date_of_birth" required>
+                            </div>
+                            <div class="field">
+                                <label>Gender Code</label>
+                                <select name="sex" required>
+                                    <option value="1">Male</option>
+                                    <option value="2">Female</option>
+                                </select>
+                            </div>
+
+                            <div class="field-group-title">Communication & Protocol</div>
+                            <div class="field">
+                                <label>Secure Email</label>
+                                <input type="email" name="email" placeholder="protocol@relay.net" required>
+                            </div>
+                            <div class="field">
+                                <label>Link Number (Phone)</label>
+                                <input type="text" name="telephone" placeholder="+00 0000 000" required>
+                            </div>
+                            <div class="field">
+                                <label>Hub Address</label>
+                                <input type="text" name="street" placeholder="Full residential string" required>
+                            </div>
+                            <div class="field">
+                                <label>Postal Index</label>
+                                <input type="text" name="postcode" placeholder="Required" required>
+                            </div>
+                            <div class="field">
+                                <label>Operations Hub (City)</label>
+                                <input type="text" name="city" required>
+                            </div>
+                            <div class="field">
+                                <label>ISO Country Code</label>
+                                <input type="text" name="country" value="65" required>
+                                <small>65 = Egypt</small>
+                            </div>
+
+                            <div class="field-group-title">Historical Lineage</div>
+                            <div class="field">
+                                <label>Maiden Identity</label>
+                                <input type="text" name="lastname_at_birth" placeholder="At-Birth Surname">
+                            </div>
+                            <div class="field">
+                                <label>Origin Jurisdiction</label>
+                                <input type="text" name="nationality_at_birth" value="71">
+                            </div>
+                            <div class="field">
+                                <label>Birth Jurisdiction</label>
+                                <input type="text" name="country_of_birth" value="71">
+                            </div>
+                            <div class="field">
+                                <label>Detail of Birthplace</label>
+                                <input type="text" name="place_of_birth">
+                            </div>
+                            <div class="field">
+                                <label>Application Nationality</label>
+                                <input type="text" name="nationality_for_application" value="71" required>
+                            </div>
+
+                            <div class="field-group-title">Credential Synchronization</div>
+                            <div class="field">
+                                <label>Passport Serial</label>
+                                <input type="text" name="traveldocument_number" placeholder="Required" required>
+                            </div>
+                            <div class="field">
+                                <label>Issuance Milestone</label>
+                                <input type="date" name="traveldocument_date_of_issue" required>
+                            </div>
+                            <div class="field">
+                                <label>Expiration Milestone</label>
+                                <input type="date" name="traveldocument_valid_until" required>
+                            </div>
+                            <div class="field">
+                                <label>Issuing Sector</label>
+                                <input type="text" name="traveldocument_issuing_authority" value="71" required>
+                            </div>
                         </div>
 
-                        <!-- Birth Info -->
-                        <div class="form-group">
-                            <label>Last Name at Birth</label>
-                            <input type="text" name="lastname_at_birth">
+                        <div style="margin-top: 60px;">
+                            <button type="submit" class="btn btn-primary btn-block" id="submitBtn" style="height: 64px; font-size: 16px;">
+                                🛡️ Synchronize Target to Matrix
+                            </button>
                         </div>
-                        <div class="form-group">
-                            <label>Nationality at Birth (code)</label>
-                            <input type="text" name="nationality_at_birth" value="71">
-                            <small>71 = Egypt</small>
-                        </div>
-                        <div class="form-group">
-                            <label>Country of Birth (code)</label>
-                            <input type="text" name="country_of_birth" value="71">
-                        </div>
-                        <div class="form-group">
-                            <label>Place of Birth</label>
-                            <input type="text" name="place_of_birth">
-                        </div>
-                        <div class="form-group">
-                            <label>Nationality for Application (code) *</label>
-                            <input type="text" name="nationality_for_application" value="71" required>
-                        </div>
+                    </form>
+                </div>
+            </div>
 
-                        <!-- Passport Info -->
-                        <div class="form-group">
-                            <label>Passport Number *</label>
-                            <input type="text" name="traveldocument_number" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Date of Issue *</label>
-                            <input type="date" name="traveldocument_date_of_issue" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Valid Until *</label>
-                            <input type="date" name="traveldocument_valid_until" required>
-                        </div>
-                        <div class="form-group">
-                            <label>Issuing Authority (code) *</label>
-                            <input type="text" name="traveldocument_issuing_authority" value="71" required>
+            <!-- ─── Tab: Registry ──────────────────────────────────── -->
+            <div class="tab-content" id="tab-clients">
+                <div class="section-card">
+                    <div class="section-title">
+                        <span>👥</span> Central Target Registry
+                    </div>
+                    <div id="allPersonsTable">
+                        <!-- Registry table injected here -->
+                    </div>
+                </div>
+            </div>
+
+            <!-- ─── Tab: Feed ──────────────────────────────────────── -->
+            <div class="tab-content" id="tab-live-logs">
+                <div class="section-card" style="padding: 0; overflow: hidden;">
+                    <div style="padding: 32px; border-bottom: 2px solid var(--glass-border); display:flex; justify-content:space-between; align-items:center; background: rgba(0,0,0,0.2);">
+                        <h2 class="section-title" style="margin:0;"><span>📟</span> System Intelligence Feed</h2>
+                        <div style="display:flex; align-items:center; gap:8px;">
+                            <span style="color: var(--success); font-size: 11px; font-weight: 800; text-transform: uppercase;">Real-Time Transmission</span>
                         </div>
                     </div>
-
-                    <!-- Calendar Selection -->
-                    <div class="calendar-selection">
-                        <h3>📅 Select Reservation</h3>
-                        <div class="radio-group" id="reservationSelectionContainer">
-                            <p style="color: #666;">Loading reservation categories...</p>
+                    <div class="log-viewer">
+                        <div class="log-scroll" id="logsContainer">
+                            <!-- Relay entries appear here -->
                         </div>
                     </div>
-
-                    <div class="form-actions">
-                        <button type="submit" class="btn btn-primary" id="submitBtn">💾 Save & Start Monitoring</button>
-                        <button type="button" class="btn btn-warning" id="cancelEditBtn" style="display: none;"
-                            onclick="cancelEdit()">✖ Cancel Edit</button>
-                    </div>
-                </form>
-            </section>
-
-
-            <!-- Active Monitors -->
-            <section class="monitors-section">
-                <h2>🔍 Active Monitors</h2>
-                <div id="activeMonitors" class="monitors-grid">
-                    <!-- Dynamically filled -->
                 </div>
-            </section>
-
-            <!-- All Persons -->
-            <section class="persons-section">
-                <h2>👥 All Persons</h2>
-                <div id="personsList" class="persons-grid">
-                    <!-- Dynamically filled -->
-                </div>
-            </section>
-
-            <!-- Real-time Logs -->
-            <section class="logs-section">
-                <h2>📊 Live Activity Log</h2>
-                <div class="logs-table-wrapper">
-                    <table class="logs-table">
-                        <thead>
-                            <tr>
-                                <th>Time</th>
-                                <th>Type</th>
-                                <th>Person</th>
-                                <th>Message</th>
-                            </tr>
-                        </thead>
-                        <tbody id="logsContainer">
-                            <!-- Real-time logs appear here -->
-                        </tbody>
-                    </table>
-                </div>
-            </section>
+            </div>
         </main>
     </div>
 
-    <!-- Notification Toast -->
-    <div id="toast" class="toast"></div>
+    <div class="toast-container" id="toastContainer"></div>
 
-    <script src="js/app.js?v=20240310_01"></script>
+    <!-- Application Engine -->
+    <script src="js/app.js?v=2026.1"></script>
 </body>
 
 </html>

@@ -1,123 +1,129 @@
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.date import DateTrigger
 from app.database import SessionLocal
 from app import crud, schemas
 from app.bot.appointment_bot import AppointmentBot
+from app.bot.browser_manager import browser_manager
+from app.bot.fast_checker import check_calendar_fast
 from app.core.config import settings
 from app.api.websocket import manager
 import asyncio
 from datetime import datetime, timedelta
 import json
 import random
-from apscheduler.triggers.date import DateTrigger
+import gc
 
 
 class MonitorService:
     """
-    Manages concurrent appointment monitoring for multiple people.
-    Each person gets their OWN browser instance (via AppointmentBot)
-    so they all run independently and simultaneously.
+    Manages concurrent appointment monitoring — ONE bot instance per RESERVATION.
+    Each reservation worker maintains its own persistent browser context/page
+    provided by the BrowserManager.
     """
 
     def __init__(self):
         self.scheduler = AsyncIOScheduler()
-        self.active_jobs = {}       # person_id -> job_id
-        self.running_locks = {}     # person_id -> asyncio.Lock (prevent overlapping checks)
-        self.playwright = None
-        self.browser = None
+        self.active_jobs = {}       # reservation_id -> job_id
+        self.running_locks = {}     # reservation_id -> asyncio.Lock
         self.is_stopping = False
 
     async def start(self):
         self.scheduler.start()
-        print("Monitor service started")
+        print("Monitor service starting...")
 
-        # Start shared playwright and browser instance
-        from playwright.async_api import async_playwright
-        self.playwright = await async_playwright().start()
-        self.browser = await self.playwright.chromium.launch(
-            headless=settings.HEADLESS,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
-        )
+        # Initialize the global browser instance
+        await browser_manager.start()
 
-        # Load active persons from DB and start monitoring
+        # Reset any stuck 'in_progress' persons to 'pending'
         db = SessionLocal()
         try:
-            active_persons = crud.get_persons(db, active_only=True)
-            for person in active_persons:
-                await self.start_monitoring(person.id)
+            crud.reset_all_in_progress(db)
+            crud.seed_reservations(db, settings.AVAILABLE_CALENDARS)
+
+            # Auto-start active reservations that have pending persons
+            active_reservations = crud.get_active_reservations_with_pending(db)
+            for reservation in active_reservations:
+                await self.start_reservation_monitor(reservation.id)
         finally:
             db.close()
 
     async def stop(self):
         self.is_stopping = True
         self.scheduler.shutdown(wait=False)
-        if self.browser:
-            await self.browser.close()
-        if self.playwright:
-            await self.playwright.stop()
+        # Cleanup browser
+        await browser_manager.stop()
+        print("Monitor service stopped")
 
-    async def start_monitoring(self, person_id: int):
-        """Start monitoring for a specific person."""
-        if person_id in self.active_jobs:
+    async def start_reservation_monitor(self, reservation_id: int):
+        """Start monitoring for a specific reservation."""
+        if reservation_id in self.active_jobs:
             return False  # Already monitoring
 
-        # Create a lock so overlapping scheduler ticks don't
-        # launch two browsers for the same person
-        self.running_locks[person_id] = asyncio.Lock()
+        self.running_locks[reservation_id] = asyncio.Lock()
 
-        # Schedule first run with a small random stagger to avoid concurrent site hits
+        # Schedule first run with a small random stagger
         delay = random.uniform(1, 5)
         job = self.scheduler.add_job(
-            self.check_person_appointments,
+            self.check_reservation,
             DateTrigger(run_date=datetime.now() + timedelta(seconds=delay)),
-            id=f"person_{person_id}",
-            args=[person_id],
+            id=f"reservation_{reservation_id}",
+            args=[reservation_id],
             replace_existing=True,
             misfire_grace_time=3600,
         )
 
-        self.active_jobs[person_id] = job.id
+        self.active_jobs[reservation_id] = job.id
 
         await manager.broadcast(json.dumps({
             "type": "monitoring_started",
-            "person_id": person_id,
+            "reservation_id": reservation_id,
             "timestamp": datetime.now().isoformat(),
         }))
 
         return True
 
-    async def stop_monitoring(self, person_id: int):
-        """Stop monitoring for a specific person."""
-        if person_id not in self.active_jobs:
+    async def stop_reservation_monitor(self, reservation_id: int):
+        """Stop monitoring for a specific reservation."""
+        if reservation_id not in self.active_jobs:
             return False
 
-        job_id = self.active_jobs[person_id]
+        job_id = self.active_jobs[reservation_id]
         try:
             self.scheduler.remove_job(job_id)
         except Exception:
             pass
-        del self.active_jobs[person_id]
+        del self.active_jobs[reservation_id]
+        self.running_locks.pop(reservation_id, None)
 
-        # Clean up lock
-        self.running_locks.pop(person_id, None)
+        # Close the browser context for this reservation
+        await browser_manager.close_reservation_context(reservation_id)
+
+        # Reset any in_progress persons back to pending
+        db = SessionLocal()
+        try:
+            persons = crud.get_all_persons_in_reservation(db, reservation_id)
+            for p in persons:
+                if p.status == "in_progress":
+                    crud.reset_person_status(db, p.id)
+        finally:
+            db.close()
 
         await manager.broadcast(json.dumps({
             "type": "monitoring_stopped",
-            "person_id": person_id,
+            "reservation_id": reservation_id,
             "timestamp": datetime.now().isoformat(),
         }))
 
         return True
 
-    async def check_person_appointments(self, person_id: int):
+    async def check_reservation(self, reservation_id: int):
         """
-        Check appointments for a specific person.
-        Each invocation creates its OWN browser — multiple people
-        run concurrently with separate browser instances.
+        Check appointments for a reservation.
+        Reuses browser context and page from BrowserManager.
         """
-        # Prevent overlapping runs for the SAME person
-        lock = self.running_locks.get(person_id)
+        lock = self.running_locks.get(reservation_id)
         if lock and lock.locked():
-            print(f"Person {person_id}: previous check still running, skipping")
+            print(f"Reservation {reservation_id}: previous check still running, skipping")
             return
 
         db = SessionLocal()
@@ -125,48 +131,80 @@ class MonitorService:
 
         try:
             async with lock:
-                person = crud.get_person(db, person_id)
-                if not person or not person.is_active:
-                    await self.stop_monitoring(person_id)
+                # Get the reservation
+                reservation = crud.get_reservation(db, reservation_id)
+                if not reservation or not reservation.is_active:
+                    await self.stop_reservation_monitor(reservation_id)
                     return
 
-                calendar_ids = person.selected_calendars or list(
-                    settings.AVAILABLE_CALENDARS.keys()
-                )
+                # Get the first pending person in queue
+                person = crud.get_next_person_in_queue(db, reservation_id)
+                if not person:
+                    print(f"Reservation {reservation_id}: no pending persons, stopping monitor")
+                    crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+                    await self.stop_reservation_monitor(reservation_id)
+                    return
 
-                # Log that we're starting a check via WebSocket (no DB save)
-                for cal_id in calendar_ids:
+                calendar_id = reservation.calendar_id
+                person_label = f"{person.firstname} {person.lastname}"
+
+                # Mark person as in_progress
+                crud.mark_person_in_progress(db, person.id)
+
+                # Broadcast checking status
+                await manager.broadcast(json.dumps({
+                    "type": "log",
+                    "reservation_id": reservation_id,
+                    "person_id": person.id,
+                    "data": {
+                        "calendar_id": calendar_id,
+                        "status": "checking",
+                        "message": f"Checking reservation {reservation.name} for {person_label}",
+                    },
+                }))
+
+                # ── Get Persistent Browser Context ──
+                try:
+                    context = await browser_manager.get_context(reservation_id)
+                except Exception as e:
+                    print(f"Failed to get browser context for {reservation_id}: {e}")
+                    raise
+
+                # ── Step 0: Fast HTTP Check ──
+                # Use Playwright's lightweight request context
+                is_available = await check_calendar_fast(context, calendar_id)
+                
+                if not is_available:
+                    # No slots found via fast checker
+                    print(f"[{calendar_id}] ({person_label}) Fast Check: No slots")
+                    # IMPORTANT: Reset person to pending so they aren't lost in the next loop
+                    crud.reset_person_status(db, person.id)
+                    
                     await manager.broadcast(json.dumps({
-                        "type": "log",
-                        "person_id": person_id,
+                        "type": "no_slots",
+                        "reservation_id": reservation_id,
+                        "person_id": person.id,
                         "data": {
-                            "calendar_id": cal_id,
-                            "status": "checking",
-                            "message": f"Checking reservation {cal_id}",
+                            "message": "No slots available at the moment",
+                            "person_name": person_label,
                         },
                     }))
+                    return
 
-                # ── Ensure Browser is Healthy (Self-healing for 24/7) ──
-                if not self.browser or not self.browser.is_connected():
-                    print("Shared browser disconnected or crashed. Restarting...")
-                    try:
-                        if self.browser: await self.browser.close()
-                    except: pass
-                    self.browser = await self.playwright.chromium.launch(
-                        headless=settings.HEADLESS,
-                        args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
-                    )
+                print(f"[{calendar_id}] SLOT DETECTED! Starting full browser flow for {person_label}...")
 
-                # ── Launch a FRESH context for this person ──
-                person_label = f"{person.firstname} {person.lastname}"
+                # ── Get/Create Page only when needed ──
+                page = await browser_manager.get_page(reservation_id)
+
+                # ── Setup Bot with reused page ──
                 bot = AppointmentBot(
-                    headless=settings.HEADLESS, 
-                    browser=self.browser,
+                    page=page,
+                    context=context,
                     person_label=person_label
                 )
                 await bot.init()
 
-                # Prepare user data (same keys the bot expects)
+                # Prepare user data
                 user_data = {
                     "lastname": person.lastname,
                     "firstname": person.firstname,
@@ -192,14 +230,15 @@ class MonitorService:
                 async def status_callback(event_type, data):
                     await manager.broadcast(json.dumps({
                         "type": event_type,
-                        "person_id": person_id,
+                        "reservation_id": reservation_id,
+                        "person_id": person.id,
                         "data": data,
                     }))
 
-                # ── Run the monitor loop (same as reference script's main()) ──
+                # ── Run the monitor loop ──
                 result = await bot.monitor_person(
                     settings.BASE_URL,
-                    calendar_ids,
+                    [calendar_id],
                     user_data,
                     status_callback,
                 )
@@ -208,9 +247,9 @@ class MonitorService:
                 if result.get("success"):
                     appointment = crud.create_appointment(
                         db,
-                        person_id,
+                        person.id,
                         schemas.AppointmentBase(
-                            calendar_id=result.get("calendar_id", ""),
+                            calendar_id=calendar_id,
                             appointment_date=result.get("details", {}).get("date", "Unknown"),
                             appointment_time=result.get("details", {}).get("time", "Unknown"),
                         ),
@@ -219,74 +258,88 @@ class MonitorService:
 
                     crud.create_log(
                         db,
-                        person_id,
+                        person.id,
                         schemas.MonitorLogBase(
-                            calendar_id=result.get("calendar_id", ""),
+                            calendar_id=calendar_id,
                             status="booked",
                             message=f"Appointment booked! Confirmation: {appointment.confirmation_code or 'N/A'}",
                         ),
                     )
 
+                    crud.mark_person_completed(db, person.id)
+
                     await manager.broadcast(json.dumps({
                         "type": "appointment_booked",
-                        "person_id": person_id,
+                        "reservation_id": reservation_id,
+                        "person_id": person.id,
                         "data": {
                             "appointment_id": appointment.id,
                             "confirmation_code": appointment.confirmation_code,
-                            "calendar_id": result.get("calendar_id"),
+                            "calendar_id": calendar_id,
+                            "person_name": person_label,
                         },
                     }))
 
-                    # Stop monitoring after successful booking
-                    await self.stop_monitoring(person_id)
-                    crud.update_person(db, person_id, schemas.PersonUpdate(is_active=False))
+                    next_person = crud.get_next_person_in_queue(db, reservation_id)
+                    if not next_person:
+                        print(f"Reservation {reservation_id}: all persons booked, stopping")
+                        crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+                        await self.stop_reservation_monitor(reservation_id)
 
                 else:
+                    # Reset person back to pending
+                    crud.reset_person_status(db, person.id)
+
                     status = "error" if "Error" in result.get("message", "") else "no_slots"
-                    # Skip database log for error/no_slots
-                    
+
                     await manager.broadcast(json.dumps({
                         "type": status,
-                        "person_id": person_id,
+                        "reservation_id": reservation_id,
+                        "person_id": person.id,
                         "data": {
                             "message": result.get("message"),
-                            "checked_calendars": result.get("checked_calendars", calendar_ids),
+                            "person_name": person_label,
                         },
                     }))
 
         except Exception as e:
             error_msg = str(e)
-            print(f"Error checking person {person_id}: {error_msg}")
+            print(f"Error checking reservation {reservation_id}: {error_msg}")
 
-            # Skip database log for system exception
+            try:
+                from app import models as _models
+                persons_in_progress = db.query(_models.Person).filter_by(
+                    reservation_id=reservation_id, status="in_progress"
+                ).all()
+                for p in persons_in_progress:
+                    crud.reset_person_status(db, p.id)
+            except:
+                pass
 
             await manager.broadcast(json.dumps({
                 "type": "error",
-                "person_id": person_id,
+                "reservation_id": reservation_id,
                 "data": {"message": error_msg},
             }))
 
         finally:
             if db:
                 db.close()
-            if bot:
-                try:
-                    await bot.close()
-                except Exception:
-                    pass
+            
+            # Memory safety
+            gc.collect()
 
-            # Schedule NEXT run if still active and not booked
-            if person_id in self.active_jobs:
-                delay = random.randint(120, 180)
+            # Schedule NEXT run if still active
+            if reservation_id in self.active_jobs:
+                # Optimized interval: 0.2 - 0.5 seconds randomized delay
+                delay = random.uniform(0.2, 0.5)
                 next_run = datetime.now() + timedelta(seconds=delay)
-                
-                print(f"Person {person_id}: Next check scheduled in {delay}s at {next_run.strftime('%H:%M:%S')}")
-                
+
                 self.scheduler.add_job(
-                    self.check_person_appointments,
+                    self.check_reservation,
                     DateTrigger(run_date=next_run),
-                    id=f"person_{person_id}",
-                    args=[person_id],
+                    id=f"reservation_{reservation_id}",
+                    args=[reservation_id],
                     replace_existing=True,
                     misfire_grace_time=3600,
                 )
