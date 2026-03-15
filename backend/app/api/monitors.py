@@ -47,5 +47,5 @@ async def stop_monitoring(reservation_id: int, db: Session = Depends(get_db)):
 @router.get("/active")
 def get_active_monitors():
     return {
-        "active_monitors": list(monitor_service.active_jobs.keys())
+        "active_monitors": list(monitor_service.active_tasks.keys())
     }

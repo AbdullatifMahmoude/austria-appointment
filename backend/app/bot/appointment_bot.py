@@ -27,8 +27,14 @@ import app.bot.ddddocr as ddddocr
 
 print = functools.partial(print, flush=True)
 
-# Single shared OCR instance (as in the reference script)
-OCR = ddddocr.DdddOcr()
+_OCR_instance = None
+
+def get_ocr():
+    global _OCR_instance
+    if _OCR_instance is None:
+        print("Initializing OCR engine (loading models)...")
+        _OCR_instance = ddddocr.DdddOcr()
+    return _OCR_instance
 
 
 class AppointmentBot:
@@ -112,7 +118,7 @@ class AppointmentBot:
                 return False
 
             # OCR — uses predict() exactly like the reference script
-            text = OCR.predict(img_bytes)
+            text = get_ocr().predict(img_bytes)
             text = re.sub(r"[^A-Za-z0-9]", "", text)
 
             if not text:
@@ -155,25 +161,33 @@ class AppointmentBot:
             await self.page.select_option("#CalendarId", calendar_id)
             await asyncio.sleep(2)
 
-            # Step 3: Progressive navigation (3 "Next" clicks)
-            # The site is slow; we wait up to 60s for the button in each step.
-            for step in range(1, 4):
+            # Step 3: Adaptive navigation (click "Next" until slots appear)
+            # The site structure varies by office; we click Next until input[name="Start"] is visible.
+            for step in range(1, 6): # Max 5 steps
+                # Check if slots are already here
+                if await self.page.locator('input[name="Start"]').count() > 0:
+                    print(f"[{self.person_label}] reached slots at step {step-1}")
+                    break
+                
                 try:
                     next_btn = self.page.locator('input[type="submit"][value="Next"]')
-                    await next_btn.wait_for(state="visible", timeout=60000)
-                    
-                    # Breath and Click
-                    await asyncio.sleep(2)
-                    await next_btn.click(no_wait_after=True)
-                    
-                    # Manual wait for the next page's markers
-                    if step < 3:
-                        # After click 1: Wait for "Number of persons" or just let it breath
-                        # After click 2: Wait for "Information" text or just let it breath
-                        await asyncio.sleep(5) 
+                    if await next_btn.is_visible(timeout=30000):
+                        # Breath and Click
+                        await asyncio.sleep(2)
+                        await next_btn.click(no_wait_after=True)
+                        # Manual wait for the next page's markers
+                        await asyncio.sleep(4) 
+                    else:
+                        # No more Next buttons, check if we arrived
+                        if await self.page.locator('input[name="Start"]').count() > 0:
+                             break
+                        print(f"[{self.person_label}] No more Next buttons found at step {step}")
+                        break
                 except Exception as e:
                     print(f"[{self.person_label}] Step {step} navigation issue: {e}")
-                    # Try once more if we lose the button
+                    # Check if we arrived despite the error
+                    if await self.page.locator('input[name="Start"]').count() > 0:
+                        break
                     continue
 
             # Step 4: Final verification and slot check

@@ -24,7 +24,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 # Create tables
-Base.metadata.create_all(bind=engine)
+# Tables are created in lifespan
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -38,6 +38,16 @@ async def lifespan(app: FastAPI):
                 "Playwright REQUIRES 'ProactorEventLoop' on Windows.\n"
                 "Please run the app using 'python run.py' instead of the uvicorn CLI.\n"
             )
+
+    # Create tables (run in thread to avoid blocking event loop)
+    loop = asyncio.get_running_loop()
+    try:
+        await loop.run_in_executor(None, lambda: Base.metadata.create_all(bind=engine))
+        print("Database tables verified/created")
+    except Exception as e:
+        print(f"Database initialization error: {e}")
+        # Note: In production, you might want to exit here if DB is critical
+        # but for now we'll allow startup to continue so we can see logs/errors.
 
     # Startup
     await monitor_service.start()

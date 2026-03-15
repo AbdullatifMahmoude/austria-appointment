@@ -43,7 +43,7 @@ class BrowserManager:
             try:
                 # is_connected is a property, not a method!
                 if self.browser:
-                    if not self.browser.is_connected:
+                    if not self.browser.is_connected():
                         should_launch = True
                 else:
                     should_launch = True
@@ -55,7 +55,8 @@ class BrowserManager:
             if self.browser:
                 print("Closing stale browser instance...")
                 try:
-                    await asyncio.wait_for(self.browser.close(), timeout=5.0)
+                    # In some environments, close() might hang if connection is already broken
+                    await asyncio.wait_for(self.browser.close(), timeout=2.0)
                 except:
                     pass
                 self.browser = None
@@ -95,20 +96,17 @@ class BrowserManager:
                     # Force a restart on the next call or if we retry
                     await self._ensure_browser_internal()
 
-            print(f"[{reservation_id}] Creating new browser context")
+            print(f"[{reservation_id}] Calling playwright new_context...")
             try:
                 ua = random.choice(self.user_agents)
                 context = await self.browser.new_context(
                     user_agent=ua,
                     viewport={'width': 1280, 'height': 800}
                 )
+                print(f"[{reservation_id}] new_context created successfully")
                 await context.route("**/*", self._handle_route)
                 
-                # Warm up the context session (increased timeout)
-                try:
-                    await context.request.get(settings.BASE_URL.split('?')[0] + "?Office=Kairo", timeout=15000)
-                except Exception as e:
-                    print(f"[{reservation_id}] Warm-up timed out or failed: {e}")
+                # No warm-up needed, FastChecker handles first request
 
                 self.contexts[reservation_id] = context
                 return context

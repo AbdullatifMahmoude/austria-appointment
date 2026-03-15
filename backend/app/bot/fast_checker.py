@@ -8,14 +8,22 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
     Returns True if slots (input[name="Start"]) are found in the response HTML.
     Target time: < 500ms
     """
-    # Optimized headers to mimic a real browser and beat other bots
+    # Extract Office from Base URL if present
+    from app.core.config import settings
+    from urllib.parse import urlparse, parse_qs
+    
+    parsed_base = urlparse(settings.BASE_URL)
+    qs = parse_qs(parsed_base.query)
+    office = qs.get('Office', ['KAIRO'])[0].upper()
+    referer = settings.BASE_URL
+
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "max-age=0",
         "Connection": "keep-alive",
         "Origin": "https://appointment.bmeia.gv.at",
-        "Referer": "https://appointment.bmeia.gv.at/?Office=Kairo",
+        "Referer": referer,
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -26,7 +34,7 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
     url = "https://appointment.bmeia.gv.at/?fromSpecificInfo=True"
     form_data = {
         "Language": "en",
-        "Office": "KAIRO",
+        "Office": office,
         "CalendarId": calendar_id,
         "PersonCount": "1",
         "Command": "Next"
