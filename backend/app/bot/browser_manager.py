@@ -1,7 +1,8 @@
 import asyncio
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 from app.core.config import settings
-from typing import Dict, Optional
+from typing import Dict, Optional, List
+import random
 
 
 class BrowserManager:
@@ -16,6 +17,13 @@ class BrowserManager:
         self.contexts: Dict[int, BrowserContext] = {}
         self.pages: Dict[int, Page] = {}
         self._lock = asyncio.Lock()
+        self.user_agents = [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
+        ]
 
     async def start(self):
         """Initialize the global browser instance."""
@@ -33,29 +41,29 @@ class BrowserManager:
             should_launch = True
         else:
             try:
-                if not self.browser.is_connected():
-                    print("Browser disconnected detected via is_connected()")
-                    should_launch = True
+                # is_connected is a property, not a method!
+                if self.browser:
+                    if not self.browser.is_connected:
+                        should_launch = True
                 else:
-                    # Double check with a ping to the browser (very fast)
-                    await asyncio.wait_for(self.browser.version(), timeout=2.0)
+                    should_launch = True
             except Exception as e:
-                print(f"Browser ping failed: {e}. Heartbeat lost. Restarting...")
+                print(f"Browser dead/unresponsive ({e}). Restarting...")
                 should_launch = True
         
         if should_launch:
             if self.browser:
                 print("Closing stale browser instance...")
                 try:
-                    # Try to close gracefully, but don't wait too long
                     await asyncio.wait_for(self.browser.close(), timeout=5.0)
                 except:
                     pass
                 self.browser = None
             
-            # Clear all stale contexts and pages
-            self.contexts = {}
-            self.pages = {}
+            # NOTE: We no longer wipe self.contexts/self.pages here.
+            # Stale context entries will be cleaned up individually in get_context/get_page
+            # when they are next accessed. This prevents killing other reservations
+            # if only one encountered a transient browser communication issue.
             
             print("Launching new Chromium instance...")
             self.browser = await self.playwright.chromium.launch(
@@ -89,17 +97,18 @@ class BrowserManager:
 
             print(f"[{reservation_id}] Creating new browser context")
             try:
+                ua = random.choice(self.user_agents)
                 context = await self.browser.new_context(
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    user_agent=ua,
                     viewport={'width': 1280, 'height': 800}
                 )
                 await context.route("**/*", self._handle_route)
                 
-                # Warm up the context session (limited timeout)
+                # Warm up the context session (increased timeout)
                 try:
-                    await context.request.get(settings.BASE_URL.split('?')[0] + "?Office=Kairo", timeout=5000)
+                    await context.request.get(settings.BASE_URL.split('?')[0] + "?Office=Kairo", timeout=15000)
                 except Exception as e:
-                    print(f"[{reservation_id}] Warm-up failed: {e}")
+                    print(f"[{reservation_id}] Warm-up timed out or failed: {e}")
 
                 self.contexts[reservation_id] = context
                 return context

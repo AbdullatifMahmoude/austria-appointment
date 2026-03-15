@@ -306,6 +306,15 @@ class MonitorService:
             error_msg = str(e)
             print(f"Error checking reservation {reservation_id}: {error_msg}")
 
+            # ONLY rotate context if the handler is actually closed/dead.
+            # Network-level resets (ECONNRESET) should just trigger a delay, not a closure.
+            is_fatal = any(x in error_msg.lower() for x in ["closed", "not connected", "broken pipe"])
+            if is_fatal:
+                print(f"[{reservation_id}] Fatal browser/context error, forcing rotation...")
+                await browser_manager.close_reservation_context(reservation_id)
+            else:
+                print(f"[{reservation_id}] Network issue ({error_msg}), waiting for retry...")
+
             try:
                 from app import models as _models
                 persons_in_progress = db.query(_models.Person).filter_by(
@@ -319,22 +328,31 @@ class MonitorService:
             await manager.broadcast(json.dumps({
                 "type": "error",
                 "reservation_id": reservation_id,
-                "data": {"message": error_msg},
+                "data": {"message": f"Connection error: {error_msg}"},
             }))
 
         finally:
             if db:
                 db.close()
-            
-            # Memory safety
             gc.collect()
 
-            # Schedule NEXT run if still active
-            if reservation_id in self.active_jobs:
-                # Optimized interval: 0.2 - 0.5 seconds randomized delay
-                delay = random.uniform(0.2, 0.5)
+            # ALWAYS schedule NEXT run if still active
+            if reservation_id in self.active_jobs and not self.is_stopping:
+                # determine delay based on what happened
+                # if inside the exception block, we want a longer delay
+                # but 'e' might not be defined if no exception occurred.
+                
+                # Check if we are in an error state by looking at the last log or just using a flag
+                is_error = 'e' in locals() and e is not None
+                
+                if is_error:
+                    # After an error, back off significantly
+                    delay = random.uniform(8.0, 15.0)
+                else:
+                    # Normal fast check delay: 1.2 to 2.5 seconds (Safer for server)
+                    delay = random.uniform(1.2, 2.5)
+                
                 next_run = datetime.now() + timedelta(seconds=delay)
-
                 self.scheduler.add_job(
                     self.check_reservation,
                     DateTrigger(run_date=next_run),
