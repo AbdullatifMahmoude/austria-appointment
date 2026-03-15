@@ -41,5 +41,8 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         return False
 
     except Exception as e:
+        # If it's a closed handler or connection error, raise it so monitor.py can handle/restart browser
+        if any(msg in str(e).lower() for msg in ["closed", "not connected", "connection closed", "broken pipe"]):
+            raise
         print(f"[FastChecker] Exception: {e}")
         return False
