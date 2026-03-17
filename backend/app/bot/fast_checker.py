@@ -33,8 +33,10 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         "Sec-Fetch-User": "?1",
     }
 
-    url = referer  # Use the base URL (with Office param) as the primary endpoint
-    
+    # Define target URLs
+    url_get = referer  # e.g., https://appointment.bmeia.gv.at/?Office=Kairo
+    url_post = "https://appointment.bmeia.gv.at/?fromSpecificInfo=True"
+
     form_data = {
         "Language": "en",
         "Office": office_raw,
@@ -43,26 +45,36 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         "Command": "Next"
     }
 
-    try:
-        # 1. Warm-up: Perform a GET request first to establish session cookies if needed.
-        # This is often required by WAFs or session-based application servers.
-        # Use a shorter timeout for the warm-up.
-        try:
-            await context.request.get(url, headers=headers, timeout=10000)
-        except Exception as warmup_err:
-            print(f"[FastChecker] Warm-up GET failed/timed out: {warmup_err}. Proceeding anyway...")
+    # Simplified headers: Let Playwright handle the most sensitive ones (UA, Sec-Fetch, etc.)
+    # based on the context's current state to look more like a real browser.
+    headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cache-Control": "max-age=0",
+        "Origin": "https://appointment.bmeia.gv.at",
+        "Referer": referer,
+        "Upgrade-Insecure-Requests": "1",
+    }
 
-        # 2. Perform the actual high-speed HTTP POST check for available slots.
-        # Increased timeout to 30000ms (30s) to handle slower server environments.
+    try:
+        # 1. Session Warm-up: Visit the office page first to get a cookie.
+        # Cloud firewalls often 'stall' the first request from a new IP/session.
+        try:
+            await context.request.get(url_get, headers=headers, timeout=20000)
+        except Exception as warmup_err:
+            print(f"[FastChecker] Warm-up GET timed out ({warmup_err}). Trying POST anyway...")
+
+        # 2. The actual Probe: POST to the form submission endpoint.
+        # 30s is a long time, but necessary if the server is throttling the IP.
         response = await context.request.post(
-            url,
+            url_post,
             form=form_data,
             headers=headers,
             timeout=30000 
         )
         
         if response.status != 200:
-            print(f"[FastChecker] HTTP {response.status} for Cal {calendar_id} at {url}")
+            print(f"[FastChecker] HTTP {response.status} for Cal {calendar_id}")
             if response.status in [429, 503, 500]:
                 raise Exception(f"Server Error {response.status}")
             return False
@@ -75,24 +87,23 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
             print(f"[FastChecker] Server BUSY/UNAVAILABLE (HTML check)")
             raise Exception("Server Busy/Maintenance")
 
-        # Check for slot radio buttons - name="Start" is the key indicator for available slots
+        # Check for slot radio buttons - 'name="Start"' is the key indicator
         if 'name="Start"' in html:
             if re.search(r'<input[^>]*name=["\']Start["\']', html):
                 return True
         
-        # Check if we were redirected to the start page (means session expired or invalid params)
+        # Check if session expired or parameters were rejected (redirects back to start)
         if 'id="CalendarId"' in html and 'name="Start"' not in html:
-            # We are back at the start, no slots here
             return False
 
         return False
 
     except Exception as e:
         msg = str(e)
-        # If it's a known connection/timeout error, re-raise to trigger monitor's retry/recovery
+        # Re-raise network errors to allow the monitor service to handle retries/restarts
         msg_lower = msg.lower()
         if any(x in msg_lower for x in ["timeout", "closed", "not connected", "reset", "busy", "broken pipe"]):
-            print(f"[FastChecker] Network/Server Error during check: {msg}")
+            print(f"[FastChecker] Network/Server Error during probe: {msg}")
             raise Exception(f"Network/Server Error: {msg}")
         
         print(f"[FastChecker] Unexpected Exception: {msg}")
