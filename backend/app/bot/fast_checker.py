@@ -33,7 +33,8 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         "Sec-Fetch-User": "?1",
     }
 
-    url = "https://appointment.bmeia.gv.at/?fromSpecificInfo=True"
+    url = referer  # Use the base URL (with Office param) as the primary endpoint
+    
     form_data = {
         "Language": "en",
         "Office": office_raw,
@@ -43,16 +44,25 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
     }
 
     try:
-        # Use context.request for a lightweight HTTP request
+        # 1. Warm-up: Perform a GET request first to establish session cookies if needed.
+        # This is often required by WAFs or session-based application servers.
+        # Use a shorter timeout for the warm-up.
+        try:
+            await context.request.get(url, headers=headers, timeout=10000)
+        except Exception as warmup_err:
+            print(f"[FastChecker] Warm-up GET failed/timed out: {warmup_err}. Proceeding anyway...")
+
+        # 2. Perform the actual high-speed HTTP POST check for available slots.
+        # Increased timeout to 30000ms (30s) to handle slower server environments.
         response = await context.request.post(
             url,
             form=form_data,
             headers=headers,
-            timeout=20000
+            timeout=30000 
         )
         
         if response.status != 200:
-            print(f"[FastChecker] HTTP {response.status} for Cal {calendar_id}")
+            print(f"[FastChecker] HTTP {response.status} for Cal {calendar_id} at {url}")
             if response.status in [429, 503, 500]:
                 raise Exception(f"Server Error {response.status}")
             return False
@@ -65,7 +75,7 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
             print(f"[FastChecker] Server BUSY/UNAVAILABLE (HTML check)")
             raise Exception("Server Busy/Maintenance")
 
-        # Check for slot radio buttons
+        # Check for slot radio buttons - name="Start" is the key indicator for available slots
         if 'name="Start"' in html:
             if re.search(r'<input[^>]*name=["\']Start["\']', html):
                 return True
@@ -82,6 +92,7 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         # If it's a known connection/timeout error, re-raise to trigger monitor's retry/recovery
         msg_lower = msg.lower()
         if any(x in msg_lower for x in ["timeout", "closed", "not connected", "reset", "busy", "broken pipe"]):
+            print(f"[FastChecker] Network/Server Error during check: {msg}")
             raise Exception(f"Network/Server Error: {msg}")
         
         print(f"[FastChecker] Unexpected Exception: {msg}")
