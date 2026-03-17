@@ -17,6 +17,8 @@ class BrowserManager:
         self.contexts: Dict[int, BrowserContext] = {}
         self.pages: Dict[int, Page] = {}
         self._lock = asyncio.Lock()
+        import time
+        self.last_restart = time.time()
         self.user_agents = [
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -32,51 +34,77 @@ class BrowserManager:
 
     async def _ensure_browser_internal(self):
         """Internal method to ensure browser is running, without lock."""
-        if not self.playwright:
-            print("Starting Playwright...")
-            self.playwright = await async_playwright().start()
-        
-        should_launch = False
-        if not self.browser:
-            should_launch = True
-        else:
-            try:
-                # is_connected is a property, not a method!
-                if self.browser:
+        try:
+            if not self.playwright:
+                print("Starting Playwright...")
+                self.playwright = await async_playwright().start()
+            
+            import time
+            current_time = time.time()
+            should_launch = False
+            
+            if not self.browser:
+                should_launch = True
+            elif current_time - self.last_restart > 43200: # 12 hours
+                print("Periodic browser recycle triggered (12h limit).")
+                should_launch = True
+                self.last_restart = current_time
+            else:
+                try:
                     if not self.browser.is_connected():
                         should_launch = True
-                else:
+                except Exception as e:
+                    print(f"Browser connection check failed ({e}). Treating as disconnected.")
                     should_launch = True
-            except Exception as e:
-                print(f"Browser dead/unresponsive ({e}). Restarting...")
-                should_launch = True
-        
-        if should_launch:
-            if self.browser:
-                print("Closing stale browser instance...")
+            
+            if should_launch:
+                if self.browser:
+                    print("Closing stale browser instance...")
+                    try:
+                        # Use a short timeout to avoid hanging on a broken connection
+                        await asyncio.wait_for(self.browser.close(), timeout=1.0)
+                    except:
+                        pass
+                    self.browser = None
+                
+                print("Launching new Chromium instance...")
                 try:
-                    # In some environments, close() might hang if connection is already broken
-                    await asyncio.wait_for(self.browser.close(), timeout=2.0)
-                except:
-                    pass
+                    self.browser = await self.playwright.chromium.launch(
+                        headless=settings.HEADLESS,
+                        args=[
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--disable-gpu",
+                            "--disable-features=IsolateOrigins,site-per-process",
+                        ]
+                    )
+                    # IMPORTANT: Clear stale contexts and pages when global browser is replaced
+                    # Any existing context object is bound to the old browser instance
+                    self.contexts.clear()
+                    self.pages.clear()
+                    print("Global browser instance started")
+                except Exception as launch_err:
+                    err_str = str(launch_err).lower()
+                    if any(x in err_str for x in ["closed", "not connected", "handler is closed", "connection closed"]):
+                        print("Playwright driver is dead. Resetting Playwright service...")
+                        try:
+                            await self.playwright.stop()
+                        except:
+                            pass
+                        self.playwright = None
+                        # Recursively call once more to re-initialize everything
+                        return await self._ensure_browser_internal()
+                    else:
+                        raise launch_err
+
+        except Exception as e:
+            # If we reach here, something is fundamentally wrong. 
+            # If it's a closed handler, we should ensure next call starts fresh.
+            if any(x in str(e).lower() for x in ["closed", "not connected", "handler is closed"]):
+                self.playwright = None
                 self.browser = None
-            
-            # NOTE: We no longer wipe self.contexts/self.pages here.
-            # Stale context entries will be cleaned up individually in get_context/get_page
-            # when they are next accessed. This prevents killing other reservations
-            # if only one encountered a transient browser communication issue.
-            
-            print("Launching new Chromium instance...")
-            self.browser = await self.playwright.chromium.launch(
-                headless=settings.HEADLESS,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                    "--disable-features=IsolateOrigins,site-per-process",
-                ]
-            )
-            print("Global browser instance started")
+            raise
+
 
     async def get_context(self, reservation_id: int) -> BrowserContext:
         """Returns or creates a specific context for a reservation."""
@@ -86,15 +114,14 @@ class BrowserManager:
             if reservation_id in self.contexts:
                 context = self.contexts[reservation_id]
                 try:
-                    # Fast check if browser is still okay
-                    if not self.browser.is_connected():
-                         raise Exception("Browser disconnected")
+                    # Check if browser is still connected AND this context belongs to the CURRENT browser instance
+                    if not self.browser.is_connected() or context.browser != self.browser:
+                         raise Exception("Context is stale or browser reloaded")
                     return context
                 except Exception as e:
-                    print(f"[{reservation_id}] Existing context stale: {e}")
+                    print(f"[{reservation_id}] Existing context stale ({e}). Cleaning up...")
                     await self.close_reservation_context_internal(reservation_id)
-                    # Force a restart on the next call or if we retry
-                    await self._ensure_browser_internal()
+                    # No need to call _ensure_browser_internal again here as it's called at top of get_context
 
             print(f"[{reservation_id}] Calling playwright new_context...")
             try:
