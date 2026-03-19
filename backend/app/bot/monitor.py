@@ -166,6 +166,7 @@ class MonitorService:
                 
                 return True # Retry next loop
 
+            # is_available could be False, True, or a dict (probe_data)
             if not is_available:
                 # No slots. Always ensure person is reset to pending 
                 # just in case they were stuck in 'in_progress'.
@@ -218,7 +219,12 @@ class MonitorService:
                     "data": data,
                 }))
 
-            result = await bot.monitor_person(settings.BASE_URL, [calendar_id], user_data, status_callback)
+            if isinstance(is_available, dict):
+                # We have the exact POST data from deep probe!
+                print(f"[{calendar_id}] Skipping UI navigation, jumping directly to target week...")
+                result = await bot.book_direct(settings.BASE_URL, calendar_id, user_data, is_available, status_callback)
+            else:
+                result = await bot.monitor_person(settings.BASE_URL, [calendar_id], user_data, status_callback)
 
             if result.get("success"):
                 appointment = crud.create_appointment(

@@ -2,10 +2,13 @@ import asyncio
 import re
 from playwright.async_api import BrowserContext
 
-async def check_calendar_fast(context: BrowserContext, calendar_id: str, reservation_id: int = 0, deep_probe: bool = False) -> bool:
+from typing import Union
+
+async def check_calendar_fast(context: BrowserContext, calendar_id: str, reservation_id: int = 0, deep_probe: bool = False) -> Union[bool, dict]:
     """
     Perform a high-speed HTTP POST check for available slots.
-    Returns True if slots (input[name="Start"]) are found in the response HTML.
+    Returns the successful POST data dict if slots are found, otherwise False.
+
     Target time: < 500ms
     """
     res_prefix = f"[{reservation_id}] " if reservation_id else ""
@@ -127,7 +130,7 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str, reserva
             if 'name="Start"' in html:
                 if re.search(r'<input[^>]*name=["\']Start["\']', html):
                     print(f"{res_prefix}[FastChecker] SLOT DETECTED in week {i} ({monday_str}) for Cal {calendar_id}!")
-                    return True
+                    return probe_data
             
             # If we see the calendar but no slots, and it's the current week, just continue to next week
             if 'id="CalendarId"' in html:

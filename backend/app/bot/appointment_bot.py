@@ -10,6 +10,7 @@ from pathlib import Path
 cv2.setNumThreads(1)
 from typing import Optional, Callable
 from playwright.async_api import async_playwright
+import json
 
 # Add the ddddocr directory to sys.path so we can import it
 # exactly like the reference script does.
@@ -360,6 +361,77 @@ class AppointmentBot:
             traceback.print_exc()
             result["message"] = f"Error: {str(e)}"
             return result
+
+    # ── direct booking (skip navigation via fast probe) ───────
+
+    async def book_direct(
+        self,
+        base_url: str,
+        calendar_id: str,
+        user_data: dict,
+        probe_data: dict,
+        progress_callback: Optional[Callable] = None,
+    ) -> dict:
+        """
+        Jump directly to the slot selection page by replicating the successful
+        POST request submitted by FastChecker. This skips check_calendar entirely.
+        """
+        try:
+            print(f"\n[{self.person_label}] Processing DIRECT BOOKING for Cal: {calendar_id}")
+            if progress_callback:
+                await progress_callback("checking", {"calendar_id": calendar_id})
+
+            # Jump to origin extremely quickly
+            await self.page.goto(base_url, wait_until="domcontentloaded")
+
+            # Build Form injection JS
+            # We inject a hidden form matching the probe data, and submit it automatically.
+            js_code = f"""
+            (() => {{
+                const form = document.createElement('form');
+                form.method = 'POST';
+                form.action = '/?fromSpecificInfo=True';
+                
+                const data = {json.dumps(probe_data)};
+                for (const key in data) {{
+                    const input = document.createElement('input');
+                    input.type = 'hidden';
+                    input.name = key;
+                    input.value = data[key];
+                    form.appendChild(input);
+                }}
+                
+                document.body.appendChild(form);
+                form.submit();
+            }})();
+            """
+            
+            # Execute JS to jump directly to the target week
+            await self.page.evaluate(js_code)
+            
+            # Wait for the slots to appear
+            try:
+                await self.page.wait_for_selector('input[name="Start"]', state="visible", timeout=15000)
+            except:
+                print(f"[{self.person_label}] Direct inject timed out waiting for slots. Aborting direct hook.")
+                return {"success": False, "message": "Failed to inject direct POST hook"}
+
+            if progress_callback:
+                await progress_callback("found", {"calendar_id": calendar_id})
+
+            book_result = await self.book_appointment(
+                user_data, progress_callback=progress_callback
+            )
+
+            book_result["calendar_id"] = calendar_id
+            return book_result
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f"[{self.person_label}] Error on direct book for {calendar_id}: {e}")
+            return {"success": False, "message": str(e), "calendar_id": calendar_id}
+
 
     # ── monitor person  (matches reference script's main loop) ──
 
