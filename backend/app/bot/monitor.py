@@ -145,7 +145,8 @@ class MonitorService:
                 import time
                 now = time.time()
                 last_deep = self.last_deep_check.get(reservation_id, 0)
-                do_deep_probe = (now - last_deep) > 30.0
+                do_deep_probe = False  # Disabled by user request to reduce IP blocking risk
+
                 
                 if do_deep_probe:
                     self.last_deep_check[reservation_id] = now
