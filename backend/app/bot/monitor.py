@@ -21,6 +21,8 @@ class MonitorService:
     def __init__(self):
         self.active_tasks = {}      # reservation_id -> asyncio.Task
         self.is_stopping = False
+        self._start_lock = asyncio.Lock()
+        self.last_deep_check = {}   # reservation_id -> float (timestamp)
 
     async def start(self):
         print("Monitor service starting...")
@@ -47,38 +49,48 @@ class MonitorService:
 
     async def start_reservation_monitor(self, reservation_id: int):
         """Start a persistent background worker for a reservation."""
-        if reservation_id in self.active_tasks:
-            prev_task = self.active_tasks[reservation_id]
-            if not prev_task.done():
-                return False
-            else:
-                self.active_tasks.pop(reservation_id, None)
+        reservation_id = int(reservation_id)
+        async with self._start_lock:
+            if reservation_id in self.active_tasks:
+                prev_task = self.active_tasks[reservation_id]
+                if not prev_task.done():
+                    print(f"[{reservation_id}] Already has an active worker task.")
+                    return False
+                else:
+                    self.active_tasks.pop(reservation_id, None)
 
-        async def worker():
-            print(f"[{reservation_id}] Worker loop started")
-            await asyncio.sleep(random.uniform(1, 3))
-            
-            while not self.is_stopping:
-                try:
-                    should_continue = await self.check_reservation(reservation_id)
-                    if not should_continue:
+            async def worker():
+                print(f"[{reservation_id}] Worker loop started")
+                # Random initial jitter to spread out multiple workers
+                await asyncio.sleep(random.uniform(1, 5))
+                
+                while not self.is_stopping:
+                    try:
+                        # Perform one check cycle
+                        should_continue = await self.check_reservation(reservation_id)
+                        if not should_continue:
+                            print(f"[{reservation_id}] check_reservation requested halt (queue empty or inactive).")
+                            break
+                        
+                        # Wait between success cycles
+                        delay = random.uniform(3.5, 7.0)
+                        await asyncio.sleep(delay)
+                        
+                    except asyncio.CancelledError:
+                        print(f"[{reservation_id}] Worker task cancelled.")
                         break
-                    
-                    # Delay between checks
-                    await asyncio.sleep(random.uniform(3.5, 6.0))
-                    
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    print(f"[{reservation_id}] Loop error: {e}")
-                    await asyncio.sleep(10)
-            
-            self.active_tasks.pop(reservation_id, None)
-            print(f"[{reservation_id}] Worker loop terminated")
+                    except Exception as e:
+                        print(f"[{reservation_id}] Worker loop unexpected error: {e}")
+                        # Don't hammer the server on error, wait longer
+                        await asyncio.sleep(10)
+                
+                self.active_tasks.pop(reservation_id, None)
+                print(f"[{reservation_id}] Worker loop terminated")
 
-        task = asyncio.create_task(worker(), name=f"res_worker_{reservation_id}")
-        self.active_tasks[reservation_id] = task
-        return True
+            task = asyncio.create_task(worker(), name=f"res_worker_{reservation_id}")
+            self.active_tasks[reservation_id] = task
+            print(f"[{reservation_id}] Worker task created: {task.get_name()}")
+            return True
 
     async def stop_reservation_monitor(self, reservation_id: int):
         """Cancel the background task for a specific reservation."""
@@ -128,12 +140,30 @@ class MonitorService:
 
             # --- 1. Quick Probe ---
             try:
+                # Only perform deep probe (checking future weeks) every 30 seconds
+                # to avoid detection and save resources.
+                import time
+                now = time.time()
+                last_deep = self.last_deep_check.get(reservation_id, 0)
+                do_deep_probe = (now - last_deep) > 30.0
+                
+                if do_deep_probe:
+                    self.last_deep_check[reservation_id] = now
+
                 context = await browser_manager.get_context(reservation_id)
+                
                 # We do NOT mark 'in_progress' here because we want the NEXT loop 
                 # iteration to pick the SAME person if no slots are found.
-                is_available = await check_calendar_fast(context, calendar_id)
+                is_available = await check_calendar_fast(context, calendar_id, reservation_id, deep_probe=do_deep_probe)
             except Exception as e:
+                error_msg = str(e).lower()
                 print(f"[{reservation_id}] ({person_label}) Probe error: {e}")
+                
+                # If the context or browser is closed, clean up so next iteration gets a fresh one
+                if any(x in error_msg for x in ["closed", "not connected", "broken pipe"]):
+                    await browser_manager.close_reservation_context(reservation_id)
+                    await asyncio.sleep(5) # Give it a bit more time to breathe
+                
                 return True # Retry next loop
 
             if not is_available:

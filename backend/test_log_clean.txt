@@ -1,0 +1,146 @@
+﻿--- Testing Shallow Probe ---
+Shallow Result: False
+--- Testing Deep Probe ---
+[99] [FastChecker] Triggering DEEP PROBE (Scanning 4 weeks ahead)
+python.exe : Traceback (most recent call last):
+At line:1 char:1
++ & "d:\Projects\Free 
+lance\austria-appointment\backend\env\Scripts\pyt ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Traceba 
+   ck (most recent call last)::String) [], RemoteEx  
+  ception
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\app\bot\fast_checker.py", line 105, in 
+check_calendar_fast
+    response = await context.request.post(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<4 lines>...
+    )
+    ^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\async_api\_gen
+erated.py", line 18730, in post
+    await self._impl_obj.post(
+    ...<11 lines>...
+    )
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\_impl\_fetch.p
+y", line 280, in post
+    return await self.fetch(
+           ^^^^^^^^^^^^^^^^^
+    ...<12 lines>...
+    )
+    ^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\_impl\_fetch.p
+y", line 319, in fetch
+    return await self._inner_fetch(
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<13 lines>...
+    )
+    ^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\_impl\_fetch.p
+y", line 410, in _inner_fetch
+    response = await self._channel.send(
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<18 lines>...
+    )
+    ^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\_impl\_connect
+ion.py", line 69, in send
+    return await self._connection.wrap_api_call(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<3 lines>...
+    )
+    ^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\env\Lib\site-packages\playwright\_impl\_connect
+ion.py", line 559, in wrap_api_call
+    raise rewrite_error(error, 
+f"{parsed_st['apiName']}: {error}") from None
+playwright._impl._errors.Error: 
+APIRequestContext.post: read ECONNRESET
+Call log:
+  - \u2192 POST https://appointment.bmeia.gv.at/?from
+SpecificInfo=True
+    - user-agent: Mozilla/5.0 (Windows NT 10.0; 
+Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 
+HeadlessChrome/145.0.7632.6 Safari/537.36
+    - accept: text/html,application/xhtml+xml,applica
+tion/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q
+=0.8
+    - accept-encoding: gzip,deflate,br
+    - Accept-Language: en-US,en;q=0.9
+    - Cache-Control: max-age=0
+    - Origin: https://appointment.bmeia.gv.at
+    - Referer: 
+https://appointment.bmeia.gv.at/?Office=Kairo
+    - Upgrade-Insecure-Requests: 1
+    - content-type: application/x-www-form-urlencoded
+    - content-length: 108
+    - cookie: AspxAutoDetectCookieSupport=1; 
+ASP.NET_SessionId=ko4bz2u1gbr5aeid4hihgnst
+
+
+During handling of the above exception, another 
+exception occurred:
+
+Traceback (most recent call last):
+  File "D:\Projects\Free 
+lance\austria-appointment\backend\run_test.py", line 
+23, in <module>
+    asyncio.run(test())
+    ~~~~~~~~~~~^^^^^^^^
+  File "D:\installedapps\Lib\asyncio\runners.py", 
+line 195, in run
+    return runner.run(main)
+           ~~~~~~~~~~^^^^^^
+  File "D:\installedapps\Lib\asyncio\runners.py", 
+line 118, in run
+    return self._loop.run_until_complete(task)
+           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File 
+"D:\installedapps\Lib\asyncio\base_events.py", line 
+719, in run_until_complete
+    return future.result()
+           ~~~~~~~~~~~~~^^
+  File "D:\Projects\Free 
+lance\austria-appointment\backend\run_test.py", line 
+15, in test
+    res2 = await check_calendar_fast(context, 
+"44281520", reservation_id=99, deep_probe=True)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\Projects\Free lance\austria-appointment\ba
+ckend\app\bot\fast_checker.py", line 149, in 
+check_calendar_fast
+    raise Exception(f"Network/Server Error: {msg}")
+Exception: Network/Server Error: 
+APIRequestContext.post: read ECONNRESET
+Call log:
+  - \u2192 POST https://appointment.bmeia.gv.at/?from
+SpecificInfo=True
+    - user-agent: Mozilla/5.0 (Windows NT 10.0; 
+Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) 
+HeadlessChrome/145.0.7632.6 Safari/537.36
+    - accept: text/html,application/xhtml+xml,applica
+tion/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q
+=0.8
+    - accept-encoding: gzip,deflate,br
+    - Accept-Language: en-US,en;q=0.9
+    - Cache-Control: max-age=0
+    - Origin: https://appointment.bmeia.gv.at
+    - Referer: 
+https://appointment.bmeia.gv.at/?Office=Kairo
+    - Upgrade-Insecure-Requests: 1
+    - content-type: application/x-www-form-urlencoded
+    - content-length: 108
+    - cookie: AspxAutoDetectCookieSupport=1; 
+ASP.NET_SessionId=ko4bz2u1gbr5aeid4hihgnst
+

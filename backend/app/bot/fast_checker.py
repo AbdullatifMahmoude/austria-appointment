@@ -2,12 +2,13 @@ import asyncio
 import re
 from playwright.async_api import BrowserContext
 
-async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool:
+async def check_calendar_fast(context: BrowserContext, calendar_id: str, reservation_id: int = 0, deep_probe: bool = False) -> bool:
     """
     Perform a high-speed HTTP POST check for available slots.
     Returns True if slots (input[name="Start"]) are found in the response HTML.
     Target time: < 500ms
     """
+    res_prefix = f"[{reservation_id}] " if reservation_id else ""
     # Extract Office from Base URL if present
     from app.core.config import settings
     from urllib.parse import urlparse, parse_qs
@@ -56,56 +57,97 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str) -> bool
         "Upgrade-Insecure-Requests": "1",
     }
 
+    from datetime import datetime, timedelta
+
+    # 1. Calculate Mondays for "Deep Probing" (Current week + next 3 weeks)
+    # The embassy system uses 'Monday' as a pagination parameter.
+    # By probing future Mondays, we can see slots before the UI shows a "Next" button.
+    now = datetime.now()
+    # Find current Monday (0=Mon, ..., 6=Sun)
+    prev_monday = now - timedelta(days=now.weekday())
+    
+    scan_weeks = []
+    for i in range(4): # Check 4 weeks total
+        m_date = prev_monday + timedelta(weeks=i)
+        # Format: M/D/YYYY 12:00:00 AM
+        scan_weeks.append(m_date.strftime("%m/%d/%Y 12:00:00 AM").replace("/0", "/"))
+    
+    # Clean up leading zeros in Month/Day as ASP.NET sometimes expects literal match
+    # Example: 03/16/2026 -> 3/16/2026
+    formatted_weeks = []
+    for w in scan_weeks:
+        parts = w.split('/')
+        m = parts[0].lstrip('0')
+        d = parts[1].lstrip('0')
+        formatted_weeks.append(f"{m}/{d}/{parts[2]}")
+
     try:
-        # 1. Session Warm-up: Visit the office page first to get a cookie.
-        # Cloud firewalls often 'stall' the first request from a new IP/session.
+        # 2. Session Warm-up: Visit the office page first to get a cookie.
         try:
             await context.request.get(url_get, headers=headers, timeout=20000)
         except Exception as warmup_err:
-            print(f"[FastChecker] Warm-up GET timed out ({warmup_err}). Trying POST anyway...")
+            warmup_msg = str(warmup_err).lower()
+            print(f"{res_prefix}[FastChecker] Warm-up GET timed out ({warmup_err}). Trying POST anyway...")
+            if any(x in warmup_msg for x in ["closed", "reset", "not connected"]):
+                await asyncio.sleep(1)
 
-        # 2. The actual Probe: POST to the form submission endpoint.
-        # 30s is a long time, but necessary if the server is throttling the IP.
-        response = await context.request.post(
-            url_post,
-            form=form_data,
-            headers=headers,
-            timeout=30000 
-        )
-        
-        if response.status != 200:
-            print(f"[FastChecker] HTTP {response.status} for Cal {calendar_id}")
-            if response.status in [429, 503, 500]:
-                raise Exception(f"Server Error {response.status}")
-            return False
+        # 3. Perform Deep Probe across multiple weeks
+        if deep_probe:
+            print(f"{res_prefix}[FastChecker] Triggering DEEP PROBE (Scanning 4 weeks ahead)")
+
+        for i, monday_str in enumerate(formatted_weeks):
+            # print(f"{res_prefix}[FastChecker] Probing week {i} ({monday_str})")
             
-        html = await response.text()
-        html_lower = html.lower()
-        
-        # Detect server-side busy states or generic errors
-        if any(msg in html_lower for msg in ["bitte warten", "too many requests", "service unavailable", "maintenance"]):
-            print(f"[FastChecker] Server BUSY/UNAVAILABLE (HTML check)")
-            raise Exception("Server Busy/Maintenance")
+            # Add Monday parameter to form data to 'jump' to future weeks
+            probe_data = form_data.copy()
+            probe_data["Monday"] = monday_str
+            
+            response = await context.request.post(
+                url_post,
+                form=probe_data,
+                headers=headers,
+                timeout=30000 
+            )
+            
+            if response.status != 200:
+                print(f"{res_prefix}[FastChecker] HTTP {response.status} for Cal {calendar_id} (Week {i})")
+                if response.status in [429, 503, 500]:
+                    raise Exception(f"Server Error {response.status}")
+                continue # Try next week
+                
+            html = await response.text()
+            html_lower = html.lower()
+            
+            # Detect server-side busy states or generic errors
+            if any(msg in html_lower for msg in ["bitte warten", "too many requests", "service unavailable", "maintenance"]):
+                print(f"{res_prefix}[FastChecker] Server BUSY/UNAVAILABLE (HTML check)")
+                raise Exception("Server Busy/Maintenance")
 
-        # Check for slot radio buttons - 'name="Start"' is the key indicator
-        if 'name="Start"' in html:
-            if re.search(r'<input[^>]*name=["\']Start["\']', html):
-                return True
-        
-        # Check if session expired or parameters were rejected (redirects back to start)
-        if 'id="CalendarId"' in html and 'name="Start"' not in html:
+            # Check for slot radio buttons - 'name="Start"' is the key indicator
+            if 'name="Start"' in html:
+                if re.search(r'<input[^>]*name=["\']Start["\']', html):
+                    print(f"{res_prefix}[FastChecker] SLOT DETECTED in week {i} ({monday_str}) for Cal {calendar_id}!")
+                    return True
+            
+            # If we see the calendar but no slots, and it's the current week, just continue to next week
+            if 'id="CalendarId"' in html:
+                # If we are NOT doing a deep probe, stop after the first week (current week)
+                if not deep_probe:
+                    break
+                continue
+            
+            # If we don't even see the calendar, something is wrong with the session
+            print(f"{res_prefix}[FastChecker] Session lost or unexpected HTML in Week {i}")
             return False
 
         return False
 
     except Exception as e:
         msg = str(e)
-        # Re-raise network errors to allow the monitor service to handle retries/restarts
         msg_lower = msg.lower()
         if any(x in msg_lower for x in ["timeout", "closed", "not connected", "reset", "busy", "broken pipe"]):
-            print(f"[FastChecker] Network/Server Error during probe: {msg}")
             raise Exception(f"Network/Server Error: {msg}")
         
-        print(f"[FastChecker] Unexpected Exception: {msg}")
+        print(f"{res_prefix}[FastChecker] Unexpected Exception: {msg}")
         return False
 
