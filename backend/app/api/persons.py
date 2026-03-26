@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from app import crud, models, schemas
 from app.database import get_db
+from app.bot.monitor import monitor_service
 
 router = APIRouter(prefix="/persons", tags=["persons"])
 
@@ -28,6 +29,8 @@ async def create_person(person: schemas.PersonCreate, db: Session = Depends(get_
             raise HTTPException(status_code=400, detail="Reservation not found")
 
     new_person = crud.create_person(db, person)
+    if new_person.reservation_id:
+        monitor_service.trigger_refresh(new_person.reservation_id)
     return new_person
 
 
@@ -66,14 +69,24 @@ async def update_person(person_id: int, person_update: schemas.PersonUpdate, db:
     if not db_person:
         raise HTTPException(status_code=404, detail="Person not found")
 
+    if db_person.reservation_id:
+        monitor_service.trigger_refresh(db_person.reservation_id)
+        
     return db_person
 
 
 @router.delete("/{person_id}")
 async def delete_person(person_id: int, db: Session = Depends(get_db)):
+    db_person = crud.get_person(db, person_id)
+    rid = db_person.reservation_id if db_person else None
+    
     success = crud.delete_person(db, person_id)
     if not success:
         raise HTTPException(status_code=404, detail="Person not found")
+        
+    if rid:
+        monitor_service.trigger_refresh(rid)
+        
     return {"message": "Person deleted successfully"}
 
 
@@ -94,4 +107,6 @@ def reset_person_status(person_id: int, db: Session = Depends(get_db)):
     if not db_person:
         raise HTTPException(status_code=404, detail="Person not found")
     crud.reset_person_status(db, person_id)
+    if db_person.reservation_id:
+        monitor_service.trigger_refresh(db_person.reservation_id)
     return {"message": "Status reset to pending"}

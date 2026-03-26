@@ -23,26 +23,37 @@ def get_reservation_by_calendar(db: Session, calendar_id: str):
 
 
 def get_reservations(db: Session):
-    reservations = db.query(models.Reservation).all()
-    result = []
-    for r in reservations:
-        person_count = db.query(models.Person).filter(models.Person.reservation_id == r.id).count()
-        pending_count = db.query(models.Person).filter(
-            models.Person.reservation_id == r.id,
-            models.Person.status == "pending"
-        ).count()
-        # Build response manually to include counts
-        res_dict = {
+    """Get all reservations with person counts using a unified query to avoid N+1."""
+    from sqlalchemy import func, case
+    
+    # Combined subquery for both total and pending counts
+    counts_stmt = db.query(
+        models.Person.reservation_id,
+        func.count(models.Person.id).label('total'),
+        # Using dictionary for better compatibility with some SQLA versions
+        func.sum(case({models.Person.status == 'pending': 1}, else_=0)).label('pending')
+    ).group_by(models.Person.reservation_id).subquery()
+
+    results = db.query(
+        models.Reservation,
+        func.coalesce(counts_stmt.c.total, 0),
+        func.coalesce(counts_stmt.c.pending, 0)
+    ).outerjoin(
+        counts_stmt, models.Reservation.id == counts_stmt.c.reservation_id
+    ).all()
+
+    return [
+        {
             "id": r.id,
             "calendar_id": r.calendar_id,
             "name": r.name,
             "is_active": r.is_active,
             "created_at": r.created_at,
-            "person_count": person_count,
-            "pending_count": pending_count,
+            "person_count": int(total),
+            "pending_count": int(pending),
         }
-        result.append(res_dict)
-    return result
+        for r, total, pending in results
+    ]
 
 
 def update_reservation(db: Session, reservation_id: int, update: schemas.ReservationUpdate):
@@ -198,13 +209,13 @@ def mark_person_in_progress(db: Session, person_id: int):
 
 
 def reset_person_status(db: Session, person_id: int):
-    """Reset a person's status back to pending."""
-    db_person = get_person(db, person_id)
-    if db_person:
-        db_person.status = "pending"
-        db.commit()
-        db.refresh(db_person)
-    return db_person
+    """Reset a person's status back to pending, only if it's not already pending."""
+    db.query(models.Person).filter(
+        models.Person.id == person_id,
+        models.Person.status != "pending"
+    ).update({"status": "pending"})
+    db.commit()
+    return get_person(db, person_id)
 
 
 def reset_all_in_progress(db: Session):
@@ -226,20 +237,12 @@ def _recompact_queue(db: Session, reservation_id: int):
 # ─── Reservations with pending persons ─────────────────────
 
 def get_active_reservations_with_pending(db: Session):
-    """Get reservations that are active AND have at least one pending person."""
-    reservations = db.query(models.Reservation).filter(
-        models.Reservation.is_active == True
-    ).all()
-
-    result = []
-    for r in reservations:
-        pending_count = db.query(models.Person).filter(
-            models.Person.reservation_id == r.id,
-            models.Person.status == "pending"
-        ).count()
-        if pending_count > 0:
-            result.append(r)
-    return result
+    """Get reservations that are active AND have at least one pending person efficiently."""
+    return db.query(models.Reservation)\
+        .join(models.Person)\
+        .filter(models.Reservation.is_active == True)\
+        .filter(models.Person.status == "pending")\
+        .distinct().all()
 
 
 # ─── Monitor Log CRUD ──────────────────────────────────────

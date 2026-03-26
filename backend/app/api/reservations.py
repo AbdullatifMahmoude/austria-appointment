@@ -59,6 +59,8 @@ def update_reservation(reservation_id: int, update: schemas.ReservationUpdate, d
     reservation = crud.update_reservation(db, reservation_id, update)
     if not reservation:
         raise HTTPException(status_code=404, detail="Reservation not found")
+    
+    monitor_service.trigger_refresh(reservation_id)
     return {"message": "Reservation updated", "id": reservation.id}
 
 
@@ -102,6 +104,7 @@ def reorder_queue(reservation_id: int, reorder: schemas.QueueReorder, db: Sessio
         raise HTTPException(status_code=404, detail="Reservation not found")
 
     crud.reorder_queue(db, reservation_id, reorder.person_ids)
+    monitor_service.trigger_refresh(reservation_id)
     return {"message": "Queue reordered"}
 
 

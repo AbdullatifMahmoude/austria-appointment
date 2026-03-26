@@ -6,6 +6,7 @@ from app.bot.fast_checker import check_calendar_fast
 from app.core.config import settings
 from app.api.websocket import manager
 import asyncio
+import time
 from datetime import datetime
 import json
 import random
@@ -23,6 +24,7 @@ class MonitorService:
         self.is_stopping = False
         self._start_lock = asyncio.Lock()
         self.last_deep_check = {}   # reservation_id -> float (timestamp)
+        self.refresh_needed = set() # IDs that need immediate cache refresh
 
     async def start(self):
         print("Monitor service starting...")
@@ -47,6 +49,11 @@ class MonitorService:
         await browser_manager.stop()
         print("Monitor service stopped")
 
+    def trigger_refresh(self, reservation_id: int):
+        """Signal the worker for this reservation to refresh its data from the DB immediately."""
+        self.refresh_needed.add(int(reservation_id))
+        print(f"[{reservation_id}] Signal received: Cache refresh triggered.")
+
     async def start_reservation_monitor(self, reservation_id: int):
         """Start a persistent background worker for a reservation."""
         reservation_id = int(reservation_id)
@@ -61,27 +68,85 @@ class MonitorService:
 
             async def worker():
                 print(f"[{reservation_id}] Worker loop started")
-                # Random initial jitter to spread out multiple workers
                 await asyncio.sleep(random.uniform(1, 5))
+                
+                cached_data = None  # {person_id, calendar_id, person_label, full_person_data}
+                last_db_refresh = 0
+                refresh_interval = 120  # 2 minutes
                 
                 while not self.is_stopping:
                     try:
-                        # Perform one check cycle
-                        should_continue = await self.check_reservation(reservation_id)
-                        if not should_continue:
-                            print(f"[{reservation_id}] check_reservation requested halt (queue empty or inactive).")
-                            break
+                        now = time.time()
                         
-                        # Wait between success cycles
+                        # Phase 1: Refresh DB data if needed (every 2 mins, first time, or if triggered)
+                        force_refresh = reservation_id in self.refresh_needed
+                        
+                        if not cached_data or (now - last_db_refresh > refresh_interval) or force_refresh:
+                            db = SessionLocal()
+                            try:
+                                reservation = crud.get_reservation(db, reservation_id)
+                                if not reservation or not reservation.is_active:
+                                    break
+                                    
+                                person = db.query(crud.models.Person).filter(
+                                    crud.models.Person.reservation_id == reservation_id,
+                                    crud.models.Person.status.in_(["pending", "in_progress"])
+                                ).order_by(crud.models.Person.queue_position).first()
+                                
+                                if not person:
+                                    # Terminate reservation if no one left
+                                    crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+                                    break
+                                
+                                cached_data = {
+                                    "person_id": person.id,
+                                    "calendar_id": reservation.calendar_id,
+                                    "label": f"{person.firstname} {person.lastname}",
+                                    "user_data": {
+                                        "lastname": person.lastname,
+                                        "firstname": person.firstname,
+                                        "date_of_birth": person.date_of_birth,
+                                        "traveldocument_number": person.traveldocument_number,
+                                        "sex": person.sex,
+                                        "street": person.street,
+                                        "postcode": person.postcode,
+                                        "city": person.city,
+                                        "country": person.country,
+                                        "telephone": person.telephone,
+                                        "email": person.email,
+                                        "lastname_at_birth": person.lastname_at_birth or "",
+                                        "nationality_at_birth": person.nationality_at_birth or "",
+                                        "country_of_birth": person.country_of_birth or "",
+                                        "place_of_birth": person.place_of_birth or "",
+                                        "nationality_for_application": person.nationality_for_application,
+                                        "traveldocument_date_of_issue": person.traveldocument_date_of_issue,
+                                        "traveldocument_valid_until": person.traveldocument_valid_until,
+                                        "traveldocument_issuing_authority": person.traveldocument_issuing_authority,
+                                    }
+                                }
+                                last_db_refresh = now
+                                self.refresh_needed.discard(reservation_id)
+                                print(f"[{reservation_id}] Memory cache refreshed from DB (Triggered: {force_refresh})")
+                            finally:
+                                db.close()
+
+                        # Phase 2: Perform the check cycle
+                        # We use the cached info to do browser check WITHOUT hitting DB
+                        should_continue = await self.check_reservation_with_cache(reservation_id, cached_data)
+                        if not should_continue:
+                            # In case it failed or someone else booked it
+                            cached_data = None 
+                            continue
+                        
+                        # Success sleep
                         delay = random.uniform(3.5, 7.0)
                         await asyncio.sleep(delay)
                         
                     except asyncio.CancelledError:
-                        print(f"[{reservation_id}] Worker task cancelled.")
                         break
                     except Exception as e:
-                        print(f"[{reservation_id}] Worker loop unexpected error: {e}")
-                        # Don't hammer the server on error, wait longer
+                        print(f"[{reservation_id}] Worker error: {e}")
+                        cached_data = None # Force refresh on error
                         await asyncio.sleep(10)
                 
                 self.active_tasks.pop(reservation_id, None)
@@ -108,173 +173,96 @@ class MonitorService:
             return True
         return False
 
-    async def check_reservation(self, reservation_id: int) -> bool:
+    async def check_reservation_with_cache(self, reservation_id: int, cached: dict) -> bool:
         """
-        Runs a check iteration. 
-        Only marks a person 'in_progress' if a slot is actually found.
+        Runs a check iteration using CACHED memory data to avoid DB SELECTs.
+        Hits the DB ONLY when a slot is found or a status transition is needed.
         """
-        db = SessionLocal()
-        bot = None
-
         try:
-            reservation = crud.get_reservation(db, reservation_id)
-            if not reservation or not reservation.is_active:
-                return False
+            calendar_id = cached["calendar_id"]
+            person_label = cached["label"]
+            person_id = cached["person_id"]
 
-            # Always pick the FIRST person who is NOT completed/failed
-            # This ensures we STAY on the leader even if they were briefly 'in_progress' 
-            # but then we hit a network hiccup or loop reset.
-            person = db.query(crud.models.Person).filter(
-                crud.models.Person.reservation_id == reservation_id,
-                crud.models.Person.status.in_(["pending", "in_progress"])
-            ).order_by(crud.models.Person.queue_position).first()
-            
-            if not person:
-                print(f"[{reservation_id}] Queue exhausted, halting worker.")
-                crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
-                return False
-
-            calendar_id = reservation.calendar_id
-            person_label = f"{person.firstname} {person.lastname}"
-            print(f"[{reservation_id}] Target: {person_label} (ID: {person.id}, Status: {person.status}) on Cal: {calendar_id}")
-
-            # --- 1. Quick Probe ---
+            # --- 1. Quick Probe (NO DB HIT) ---
             try:
-                # Only perform deep probe (checking future weeks) every 30 seconds
-                # to avoid detection and save resources.
-                import time
-                now = time.time()
-                last_deep = self.last_deep_check.get(reservation_id, 0)
-                do_deep_probe = False  # Disabled by user request to reduce IP blocking risk
-
+                # We already know do_deep_probe is False/experimental
+                do_deep_probe = False 
                 
-                if do_deep_probe:
-                    self.last_deep_check[reservation_id] = now
-
                 context = await browser_manager.get_context(reservation_id)
-                
-                # We do NOT mark 'in_progress' here because we want the NEXT loop 
-                # iteration to pick the SAME person if no slots are found.
                 is_available = await check_calendar_fast(context, calendar_id, reservation_id, deep_probe=do_deep_probe)
             except Exception as e:
                 error_msg = str(e).lower()
                 print(f"[{reservation_id}] ({person_label}) Probe error: {e}")
-                
-                # If the context or browser is closed, clean up so next iteration gets a fresh one
                 if any(x in error_msg for x in ["closed", "not connected", "broken pipe"]):
                     await browser_manager.close_reservation_context(reservation_id)
-                    await asyncio.sleep(5) # Give it a bit more time to breathe
-                
+                    await asyncio.sleep(5)
                 return True # Retry next loop
 
-            # is_available could be False, True, or a dict (probe_data)
             if not is_available:
-                # No slots. Always ensure person is reset to pending 
-                # just in case they were stuck in 'in_progress'.
-                crud.reset_person_status(db, person.id)
-                
+                # Still no slots. We optionally update manager via WS, but NO DB HIT.
                 await manager.broadcast(json.dumps({
                     "type": "no_slots",
                     "reservation_id": reservation_id,
-                    "person_id": person.id,
+                    "person_id": person_id,
                     "data": {"message": "No slots available", "person_name": person_label},
                 }))
                 return True
 
-            # --- 2. Slot Detected! Full Process ---
-            # NOW we lock the person
-            crud.mark_person_in_progress(db, person.id)
-            print(f"[{calendar_id}] SLOT DETECTED! Starting full browser flow for {person_label}...")
-            
-            page = await browser_manager.get_page(reservation_id)
-            bot = AppointmentBot(page=page, context=context, person_label=person_label)
-            await bot.init()
+            # --- 2. Slot Detected! (DB HIT REQUIRED) ---
+            db = SessionLocal()
+            try:
+                # Lock person
+                crud.mark_person_in_progress(db, person_id)
+                print(f"[{calendar_id}] SLOT! Starting full flow for {person_label}...")
+                
+                page = await browser_manager.get_page(reservation_id)
+                context = await browser_manager.get_context(reservation_id)
+                bot = AppointmentBot(page=page, context=context, person_label=person_label)
+                await bot.init()
 
-            user_data = {
-                "lastname": person.lastname,
-                "firstname": person.firstname,
-                "date_of_birth": person.date_of_birth,
-                "traveldocument_number": person.traveldocument_number,
-                "sex": person.sex,
-                "street": person.street,
-                "postcode": person.postcode,
-                "city": person.city,
-                "country": person.country,
-                "telephone": person.telephone,
-                "email": person.email,
-                "lastname_at_birth": person.lastname_at_birth or "",
-                "nationality_at_birth": person.nationality_at_birth or "",
-                "country_of_birth": person.country_of_birth or "",
-                "place_of_birth": person.place_of_birth or "",
-                "nationality_for_application": person.nationality_for_application,
-                "traveldocument_date_of_issue": person.traveldocument_date_of_issue,
-                "traveldocument_valid_until": person.traveldocument_valid_until,
-                "traveldocument_issuing_authority": person.traveldocument_issuing_authority,
-            }
+                async def status_callback(event_type, data):
+                    await manager.broadcast(json.dumps({
+                        "type": event_type, "reservation_id": reservation_id,
+                        "person_id": person_id, "data": data,
+                    }))
 
-            async def status_callback(event_type, data):
-                await manager.broadcast(json.dumps({
-                    "type": event_type,
-                    "reservation_id": reservation_id,
-                    "person_id": person.id,
-                    "data": data,
-                }))
+                if isinstance(is_available, dict):
+                    result = await bot.book_direct(settings.BASE_URL, calendar_id, cached["user_data"], is_available, status_callback)
+                else:
+                    result = await bot.monitor_person(settings.BASE_URL, [calendar_id], cached["user_data"], status_callback)
 
-            if isinstance(is_available, dict):
-                # We have the exact POST data from deep probe!
-                print(f"[{calendar_id}] Skipping UI navigation, jumping directly to target week...")
-                result = await bot.book_direct(settings.BASE_URL, calendar_id, user_data, is_available, status_callback)
-            else:
-                result = await bot.monitor_person(settings.BASE_URL, [calendar_id], user_data, status_callback)
-
-            if result.get("success"):
-                appointment = crud.create_appointment(
-                    db, person.id,
-                    schemas.AppointmentBase(
-                        calendar_id=calendar_id,
-                        appointment_date=result.get("details", {}).get("date", "Unknown"),
-                        appointment_time=result.get("details", {}).get("time", "Unknown"),
-                    ),
-                    confirmation_code=result.get("details", {}).get("confirmation_code")
-                )
-                crud.mark_person_completed(db, person.id)
-                await manager.broadcast(json.dumps({
-                    "type": "appointment_booked",
-                    "reservation_id": reservation_id,
-                    "person_id": person.id,
-                    "data": {
-                        "appointment_id": appointment.id,
-                        "confirmation_code": appointment.confirmation_code,
-                        "calendar_id": calendar_id,
-                        "person_name": person_label,
-                    },
-                }))
-            else:
-                # Revert to pending
-                crud.reset_person_status(db, person.id)
-                await manager.broadcast(json.dumps({
-                    "type": "error",
-                    "reservation_id": reservation_id,
-                    "person_id": person.id,
-                    "data": {"message": result.get("message"), "person_name": person_label},
-                }))
+                if result.get("success"):
+                    appointment = crud.create_appointment(
+                        db, person_id,
+                        schemas.AppointmentBase(
+                            calendar_id=calendar_id,
+                            appointment_date=result.get("details", {}).get("date", "Unknown"),
+                            appointment_time=result.get("details", {}).get("time", "Unknown"),
+                        ),
+                        confirmation_code=result.get("details", {}).get("confirmation_code")
+                    )
+                    crud.mark_person_completed(db, person_id)
+                    await manager.broadcast(json.dumps({
+                        "type": "appointment_booked",
+                        "reservation_id": reservation_id,
+                        "person_id": person_id,
+                        "data": {
+                            "appointment_id": appointment.id,
+                            "confirmation_code": appointment.confirmation_code,
+                            "calendar_id": calendar_id,
+                            "person_name": person_label,
+                        },
+                    }))
+                    return False # Stop worker, need fresh person
+                else:
+                    crud.reset_person_status(db, person_id)
+                    return True
+            finally:
+                db.close()
 
         except Exception as e:
-            print(f"Error in check_reservation {reservation_id}: {e}")
-            if 'person' in locals() and person:
-                # Only reset if we actually marked them in_progress
-                db.query(crud.models.Person).filter_by(id=person.id, status="in_progress").update({"status": "pending"})
-                db.commit()
-            
-            error_msg = str(e).lower()
-            if any(x in error_msg for x in ["closed", "not connected", "broken pipe"]):
-                await browser_manager.close_reservation_context(reservation_id)
-
-        finally:
-            db.close()
-            gc.collect()
-
-        return True
+            print(f"Error in check_reservation_with_cache {reservation_id}: {e}")
+            return False # Force a fresh fetch next time
 
 
 # Global monitor service instance
