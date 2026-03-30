@@ -60,14 +60,19 @@ function handleWSUpdate(data) {
         addLogEntry(data);
     }
 
-    if (data.type === 'appointment_booked') {
-        showToast(`CRITICAL SUCCESS: Appointment Secured for ${data.data?.person_name}`, 'success');
-        loadReservations();
-        loadAllPersons();
+    // Refresh reservation and queue lists on major state changes
+    if (['appointment_booked', 'monitoring_started', 'monitoring_stopped', 'status_changed', 'checking'].includes(data.type)) {
+        // Debounce refresh slightly to avoid blast on startup
+        if (!window._refreshTimeout) {
+            window._refreshTimeout = setTimeout(() => {
+                loadReservations();
+                window._refreshTimeout = null;
+            }, 1000);
+        }
     }
 
-    if (data.type === 'monitoring_started' || data.type === 'monitoring_stopped') {
-        loadReservations();
+    if (data.type === 'appointment_booked') {
+        showToast(`CRITICAL SUCCESS: Appointment Secured for ${data.data?.person_name}`, 'success');
     }
 }
 

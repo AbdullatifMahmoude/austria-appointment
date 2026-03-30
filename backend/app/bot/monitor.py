@@ -191,6 +191,14 @@ class MonitorService:
 
             # --- 1. Quick Probe (NO DB HIT) ---
             try:
+                # Notify UI that we are starting a scan
+                await manager.broadcast(json.dumps({
+                    "type": "checking",
+                    "reservation_id": reservation_id,
+                    "person_id": person_id,
+                    "data": {"person_name": person_label},
+                }))
+
                 # We already know do_deep_probe is False/experimental
                 do_deep_probe = False 
                 
@@ -199,7 +207,16 @@ class MonitorService:
             except Exception as e:
                 error_msg = str(e).lower()
                 print(f"[{reservation_id}] ({person_label}) Probe error: {e}")
-                if any(x in error_msg for x in ["closed", "not connected", "broken pipe"]):
+                
+                # Notify UI about the error (important for server visibility)
+                await manager.broadcast(json.dumps({
+                    "type": "error",
+                    "reservation_id": reservation_id,
+                    "person_id": person_id,
+                    "data": {"message": f"Probe error: {str(e)}", "person_name": person_label},
+                }))
+
+                if any(x in error_msg for x in ["closed", "not connected", "broken pipe", "not yet launched"]):
                     await browser_manager.close_reservation_context(reservation_id)
                     await asyncio.sleep(5)
                 return True # Retry next loop
@@ -219,6 +236,13 @@ class MonitorService:
             db = SessionLocal()
             try:
                 crud.mark_person_in_progress(db, person_id)
+                # Notify UI about status change
+                await manager.broadcast(json.dumps({
+                    "type": "status_changed", 
+                    "reservation_id": reservation_id,
+                    "person_id": person_id,
+                    "data": {"status": "in_progress", "person_name": person_label}
+                }))
             finally:
                 db.close()
 
@@ -247,6 +271,13 @@ class MonitorService:
                 db = SessionLocal()
                 try:
                     crud.reset_person_status(db, person_id)
+                    # Notify UI about reset
+                    await manager.broadcast(json.dumps({
+                        "type": "status_changed", 
+                        "reservation_id": reservation_id,
+                        "person_id": person_id,
+                        "data": {"status": "pending", "person_name": person_label}
+                    }))
                 finally:
                     db.close()
                 return True
@@ -309,6 +340,13 @@ class MonitorService:
                         return False
                 else:
                     crud.reset_person_status(db, person_id)
+                    # Notify UI about reset
+                    await manager.broadcast(json.dumps({
+                        "type": "status_changed", 
+                        "reservation_id": reservation_id,
+                        "person_id": person_id,
+                        "data": {"status": "pending", "person_name": person_label}
+                    }))
                     return True
             finally:
                 db.close()
