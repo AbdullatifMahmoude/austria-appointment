@@ -218,6 +218,20 @@ def reset_person_status(db: Session, person_id: int):
     return get_person(db, person_id)
 
 
+def move_person_to_bottom(db: Session, person_id: int):
+    """Move a person to the bottom of the queue and reset status to pending."""
+    db_person = get_person(db, person_id)
+    if db_person:
+        max_pos = db.query(func.max(models.Person.queue_position)).filter(
+            models.Person.reservation_id == db_person.reservation_id
+        ).scalar() or 0
+        db_person.queue_position = max_pos + 1
+        db_person.status = "pending"
+        db.commit()
+        db.refresh(db_person)
+    return db_person
+
+
 def reset_all_in_progress(db: Session):
     """Reset all in_progress persons to pending (typically on startup)."""
     db.query(models.Person).filter(models.Person.status == "in_progress").update({"status": "pending"})

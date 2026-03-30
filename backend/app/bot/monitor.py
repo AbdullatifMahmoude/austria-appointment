@@ -351,15 +351,27 @@ class MonitorService:
                         
                         return False
                 else:
-                    crud.reset_person_status(db, person_id)
-                    # Notify UI about reset
-                    await manager.broadcast(json.dumps({
-                        "type": "status_changed", 
-                        "reservation_id": reservation_id,
-                        "person_id": person_id,
-                        "data": {"status": "pending", "person_name": person_label}
-                    }))
-                    return True
+                    if result.get("message") == "Captcha accepted but form has other errors":
+                        # Move them to the bottom of the list instead of failing
+                        crud.move_person_to_bottom(db, person_id)
+                        print(f"[{reservation_id}] Person failed form validation: {result.get('details', {}).get('errors')}. Moving to bottom of the list.")
+                        await manager.broadcast(json.dumps({
+                            "type": "status_changed", 
+                            "reservation_id": reservation_id,
+                            "person_id": person_id,
+                            "data": {"status": "pending", "person_name": person_label}
+                        }))
+                        return False # Causes the monitor to grab the next pending person
+                    else:
+                        crud.reset_person_status(db, person_id)
+                        # Notify UI about reset
+                        await manager.broadcast(json.dumps({
+                            "type": "status_changed", 
+                            "reservation_id": reservation_id,
+                            "person_id": person_id,
+                            "data": {"status": "pending", "person_name": person_label}
+                        }))
+                        return True
             finally:
                 db.close()
 
