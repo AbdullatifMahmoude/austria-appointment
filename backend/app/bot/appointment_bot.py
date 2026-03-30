@@ -215,6 +215,19 @@ class AppointmentBot:
 
     # ── fill form  (matches reference script exactly) ─────────
 
+    def _reformat_date(self, date_str: str) -> str:
+        """Convert DD/MM/YYYY (stored in DB) to M/D/YYYY (expected by site)."""
+        if not date_str or "/" not in date_str:
+            return date_str
+        parts = date_str.split("/")
+        if len(parts) == 3:
+            # Swap day and month, and remove leading zeros for extra compatibility
+            d = parts[0].lstrip("0")
+            m = parts[1].lstrip("0")
+            y = parts[2]
+            return f"{m}/{d}/{y}"
+        return date_str
+
     async def fill_form(self, user_data: dict):
         """
         Fill the appointment form exactly like the reference script.
@@ -222,7 +235,13 @@ class AppointmentBot:
         """
         await self.page.fill("#Lastname", user_data.get("lastname", ""))
         await self.page.fill("#Firstname", user_data.get("firstname", ""))
-        await self.page.fill("#DateOfBirth", user_data.get("date_of_birth", ""))
+        
+        # Reformatted dates
+        dob = self._reformat_date(user_data.get("date_of_birth", ""))
+        issue_date = self._reformat_date(user_data.get("traveldocument_date_of_issue", ""))
+        expiry_date = self._reformat_date(user_data.get("traveldocument_valid_until", ""))
+
+        await self.page.fill("#DateOfBirth", dob)
         await self.page.fill("#TraveldocumentNumber", user_data.get("traveldocument_number", ""))
         await self.page.select_option("#Sex", user_data.get("sex", ""))
         await self.page.fill("#Street", user_data.get("street", ""))
@@ -236,8 +255,8 @@ class AppointmentBot:
         await self.page.select_option("#CountryOfBirth", user_data.get("country_of_birth", ""))
         await self.page.fill("#PlaceOfBirth", user_data.get("place_of_birth", ""))
         await self.page.select_option("#NationalityForApplication", user_data.get("nationality_for_application", ""))
-        await self.page.fill("#TraveldocumentDateOfIssue", user_data.get("traveldocument_date_of_issue", ""))
-        await self.page.fill("#TraveldocumentValidUntil", user_data.get("traveldocument_valid_until", ""))
+        await self.page.fill("#TraveldocumentDateOfIssue", issue_date)
+        await self.page.fill("#TraveldocumentValidUntil", expiry_date)
         await self.page.select_option("#TraveldocumentIssuingAuthority", user_data.get("traveldocument_issuing_authority", ""))
         await self.page.check("#DSGVOAccepted")
 

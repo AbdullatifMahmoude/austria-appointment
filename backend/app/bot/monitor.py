@@ -96,7 +96,8 @@ class MonitorService:
                                 if not person:
                                     # Terminate reservation if no one left
                                     print(f"[{reservation_id}] No pending persons left. Terminating monitor.")
-                                    crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+                                    # Use the proper stop method to clean up browser context and tasks
+                                    asyncio.create_task(self.stop_reservation_monitor(reservation_id))
                                     break
                                 
                                 cached_data = {
@@ -164,18 +165,29 @@ class MonitorService:
             return True
 
     async def stop_reservation_monitor(self, reservation_id: int):
-        """Cancel the background task for a specific reservation."""
+        """Cancel the background task for a specific reservation and update DB."""
+        reservation_id = int(reservation_id)
+        
+        # 1. Update Database Status
+        db = SessionLocal()
+        try:
+            crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
+        finally:
+            db.close()
+
+        # 2. Stop Python Task
         task = self.active_tasks.pop(reservation_id, None)
         if task:
-            task.cancel()
-            try:
-                # Wait for task to finish cleanup
-                await task
-            except asyncio.CancelledError:
-                pass
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
             
-            # Clean up browser context for this reservation
+            # 3. Clean up browser context
             await browser_manager.close_reservation_context(reservation_id)
+            print(f"[{reservation_id}] Monitor stop sequence complete.")
             return True
         return False
 
