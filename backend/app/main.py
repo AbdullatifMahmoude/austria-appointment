@@ -49,8 +49,9 @@ async def lifespan(app: FastAPI):
         # Note: In production, you might want to exit here if DB is critical
         # but for now we'll allow startup to continue so we can see logs/errors.
 
-    # Startup
-    await monitor_service.start()
+    # Start monitors in the background so we don't block app startup
+    # (Important for server health checks)
+    asyncio.create_task(monitor_service.start())
     yield
     # Shutdown
     await monitor_service.stop()

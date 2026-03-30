@@ -85,15 +85,21 @@ async def check_calendar_fast(context: BrowserContext, calendar_id: str, reserva
         formatted_weeks.append(f"{m}/{d}/{parts[2]}")
 
     try:
-        # 2. Session Warm-up: Visit the office page first to get a cookie.
-        try:
-            await context.request.get(url_get, headers=headers, timeout=20000)
-        except Exception as warmup_err:
-            warmup_msg = str(warmup_err).lower()
-            print(f"{res_prefix}[FastChecker] Warm-up GET timed out ({warmup_err}). Trying POST anyway...")
-            if any(x in warmup_msg for x in ["closed", "reset", "not connected"]):
-                await asyncio.sleep(1)
-
+        # 2. Session Warm-up: Only GET if we don't have cookies yet.
+        # This significantly reduces network hits and speeds up cycles on server.
+        cookies = await context.cookies()
+        has_session = any(c['name'] == 'ASP.NET_SessionId' for c in cookies)
+        
+        if not has_session:
+            print(f"{res_prefix}[FastChecker] No existing session found. Warming up...")
+            try:
+                await context.request.get(url_get, headers=headers, timeout=15000)
+            except Exception as warmup_err:
+                warmup_msg = str(warmup_err).lower()
+                print(f"{res_prefix}[FastChecker] Warm-up GET timed out ({warmup_err}). Trying POST anyway...")
+                if any(x in warmup_msg for x in ["closed", "reset", "not connected"]):
+                    await asyncio.sleep(1)
+        
         # 3. Perform Deep Probe across multiple weeks
         if deep_probe:
             print(f"{res_prefix}[FastChecker] Triggering DEEP PROBE (Scanning 4 weeks ahead)")

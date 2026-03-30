@@ -6,11 +6,26 @@ import json
 class ConnectionManager:
     def __init__(self):
         self.active_connections: List[WebSocket] = []
-        
+        self._heartbeat_task = None
+
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
         self.active_connections.append(websocket)
+        # Start heartbeat if not running
+        if self._heartbeat_task is None or self._heartbeat_task.done():
+            import asyncio
+            self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         
+    async def _heartbeat_loop(self):
+        import asyncio
+        while True:
+            await asyncio.sleep(20)
+            if not self.active_connections:
+                continue
+            
+            # Send an empty ping
+            await self.broadcast(json.dumps({"type": "ping", "data": {"ts": asyncio.get_event_loop().time()}}))
+
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
