@@ -95,6 +95,7 @@ class MonitorService:
                                 
                                 if not person:
                                     # Terminate reservation if no one left
+                                    print(f"[{reservation_id}] No pending persons left. Terminating monitor.")
                                     crud.update_reservation(db, reservation_id, schemas.ReservationUpdate(is_active=False))
                                     break
                                 
@@ -126,7 +127,10 @@ class MonitorService:
                                 }
                                 last_db_refresh = now
                                 self.refresh_needed.discard(reservation_id)
-                                print(f"[{reservation_id}] Memory cache refreshed from DB (Triggered: {force_refresh})")
+                                
+                                # Only log if it was manually triggered or first time
+                                if force_refresh or last_db_refresh == now:
+                                    print(f"[{reservation_id}] Memory cache refreshed from DB (Triggered: {force_refresh})")
                             finally:
                                 db.close()
 
@@ -136,18 +140,20 @@ class MonitorService:
                         if not should_continue:
                             # In case it failed or someone else booked it
                             cached_data = None 
-                            continue
+                            # Don't immediate continue - ALWAYS sleep to prevent tight loops on errors
                         
-                        # Success sleep
+                        # Success/Retry sleep
                         delay = random.uniform(3.5, 7.0)
                         await asyncio.sleep(delay)
                         
                     except asyncio.CancelledError:
                         break
                     except Exception as e:
-                        print(f"[{reservation_id}] Worker error: {e}")
+                        print(f"[{reservation_id}] Worker system error: {e}")
+                        import traceback
+                        traceback.print_exc()
                         cached_data = None # Force refresh on error
-                        await asyncio.sleep(10)
+                        await asyncio.sleep(15) # Longer sleep on unexpected crash
                 
                 self.active_tasks.pop(reservation_id, None)
                 print(f"[{reservation_id}] Worker loop terminated")
@@ -208,13 +214,18 @@ class MonitorService:
                 }))
                 return True
 
-            # --- 2. Slot Detected! (DB HIT REQUIRED) ---
+            # --- 2. Slot Detected! ---
+            # Phase 2a: Mark as in-progress immediately with a short-lived session
             db = SessionLocal()
             try:
-                # Lock person
                 crud.mark_person_in_progress(db, person_id)
-                print(f"[{calendar_id}] SLOT! Starting full flow for {person_label}...")
-                
+            finally:
+                db.close()
+
+            print(f"[{calendar_id}] SLOT! Starting full flow for {person_label}...")
+            
+            # Phase 2b: Long running browser operations (NO DB SESSION)
+            try:
                 page = await browser_manager.get_page(reservation_id)
                 context = await browser_manager.get_context(reservation_id)
                 bot = AppointmentBot(page=page, context=context, person_label=person_label)
@@ -230,30 +241,72 @@ class MonitorService:
                     result = await bot.book_direct(settings.BASE_URL, calendar_id, cached["user_data"], is_available, status_callback)
                 else:
                     result = await bot.monitor_person(settings.BASE_URL, [calendar_id], cached["user_data"], status_callback)
+            except Exception as e:
+                print(f"[{reservation_id}] Bot Execution Crash: {e}")
+                # Reset person status if bot crashed BEFORE finishing
+                db = SessionLocal()
+                try:
+                    crud.reset_person_status(db, person_id)
+                finally:
+                    db.close()
+                return True
 
+            # Phase 2c: Handle result with a FRESH DB SESSION
+            db = SessionLocal()
+            try:
                 if result.get("success"):
-                    appointment = crud.create_appointment(
-                        db, person_id,
-                        schemas.AppointmentBase(
-                            calendar_id=calendar_id,
-                            appointment_date=result.get("details", {}).get("date", "Unknown"),
-                            appointment_time=result.get("details", {}).get("time", "Unknown"),
-                        ),
-                        confirmation_code=result.get("details", {}).get("confirmation_code")
-                    )
-                    crud.mark_person_completed(db, person_id)
-                    await manager.broadcast(json.dumps({
-                        "type": "appointment_booked",
-                        "reservation_id": reservation_id,
-                        "person_id": person_id,
-                        "data": {
-                            "appointment_id": appointment.id,
-                            "confirmation_code": appointment.confirmation_code,
-                            "calendar_id": calendar_id,
-                            "person_name": person_label,
-                        },
-                    }))
-                    return False # Stop worker, need fresh person
+                    try:
+                        appointment = crud.create_appointment(
+                            db, person_id,
+                            schemas.AppointmentBase(
+                                calendar_id=calendar_id,
+                                appointment_date=result.get("details", {}).get("date", "Unknown"),
+                                appointment_time=result.get("details", {}).get("time", "Unknown"),
+                            ),
+                            confirmation_code=result.get("details", {}).get("confirmation_code")
+                        )
+                        crud.mark_person_completed(db, person_id)
+                        print(f"[{reservation_id}] SUCCESS: Appointment saved to DB for {person_label}!")
+                        
+                        await manager.broadcast(json.dumps({
+                            "type": "appointment_booked",
+                            "reservation_id": reservation_id,
+                            "person_id": person_id,
+                            "data": {
+                                "appointment_id": appointment.id,
+                                "confirmation_code": appointment.confirmation_code,
+                                "calendar_id": calendar_id,
+                                "person_name": person_label,
+                            },
+                        }))
+                        return False # Stop worker, need fresh person
+                    except Exception as db_err:
+                        # Critical error: Booking succeeded on site but failed to save in DB
+                        print(f"[{reservation_id}] CRITICAL: Successfully booked but failed to save to DB: {db_err}")
+                        # Retry DB save a few times with fresh sessions
+                        for retry in range(3):
+                            await asyncio.sleep(5)
+                            print(f"[{reservation_id}] Retrying DB save (attempt {retry+1})...")
+                            db_retry = SessionLocal()
+                            try:
+                                appointment = crud.create_appointment(
+                                    db_retry, person_id,
+                                    schemas.AppointmentBase(
+                                        calendar_id=calendar_id,
+                                        appointment_date=result.get("details", {}).get("date", "Unknown"),
+                                        appointment_time=result.get("details", {}).get("time", "Unknown"),
+                                    ),
+                                    confirmation_code=result.get("details", {}).get("confirmation_code")
+                                )
+                                crud.mark_person_completed(db_retry, person_id)
+                                print(f"[{reservation_id}] DB save recovered after retry.")
+                                return False
+                            except Exception as re_err:
+                                print(f"[{reservation_id}] Retry {retry+1} failed: {re_err}")
+                            finally:
+                                db_retry.close()
+                        
+                        return False
                 else:
                     crud.reset_person_status(db, person_id)
                     return True
@@ -262,6 +315,8 @@ class MonitorService:
 
         except Exception as e:
             print(f"Error in check_reservation_with_cache {reservation_id}: {e}")
+            import traceback
+            traceback.print_exc()
             return False # Force a fresh fetch next time
 
 
