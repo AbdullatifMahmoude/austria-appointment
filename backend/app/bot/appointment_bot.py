@@ -330,17 +330,37 @@ class AppointmentBot:
                             "span[data-valmsg-for='CaptchaText'].field-validation-error"
                         )
                         if await captcha_err.count() == 0:
+                            page_text = ""
+                            try:
+                                page_text = await self.page.evaluate("document.body.innerText")
+                                if "allocated otherwise" in page_text:
+                                    print(f"[{self.person_label}] Slot was taken by someone else during booking!")
+                                    result["message"] = "Slot taken by someone else"
+                                    result["details"]["errors"] = "Slot taken"
+                                    return result
+                            except Exception:
+                                pass
+
                             print("    CAPTCHA ACCEPTED! But form has other errors:")
                             result["message"] = "Captcha accepted but form has other errors"
                             try:
                                 errors = await self.page.locator(".field-validation-error, .validation-summary-errors").all_inner_texts()
                                 error_msgs = [e.strip() for e in errors if e.strip()]
-                                summary = " | ".join(error_msgs) if error_msgs else "Unknown validation error"
+                                summary = " | ".join(error_msgs) if error_msgs else ""
+                                
+                                if not summary:
+                                    if not page_text:
+                                        page_text = await self.page.evaluate("document.body.innerText")
+                                    lines = [line.strip() for line in page_text.split('\n') if line.strip()]
+                                    summary = "Unknown error. Page snippet: " + " | ".join(lines[:20])
+                                else:
+                                    summary = f"Validation Error: {summary}"
+                                    
                                 print(f"    {summary}")
                                 result["details"]["errors"] = summary
                             except Exception as e:
                                 print(f"    Failed to read errors: {e}")
-                                result["details"]["errors"] = "Unknown validation error"
+                                result["details"]["errors"] = "Failed to extract errors"
                             return result
 
                         print(f"[{self.person_label}]    Captcha rejected")
@@ -402,7 +422,10 @@ class AppointmentBot:
                 await progress_callback("checking", {"calendar_id": calendar_id})
 
             # Jump to origin extremely quickly
-            await self.page.goto(base_url, wait_until="domcontentloaded")
+            try:
+                await self.page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+            except Exception as nav_e:
+                print(f"[{self.person_label}] Warning during direct book navigation: {nav_e}. Attempting to inject anyway...")
 
             # Build Form injection JS
             # We inject a hidden form matching the probe data, and submit it automatically.
