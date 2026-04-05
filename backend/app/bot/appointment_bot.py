@@ -333,13 +333,14 @@ class AppointmentBot:
                             print("    CAPTCHA ACCEPTED! But form has other errors:")
                             result["message"] = "Captcha accepted but form has other errors"
                             try:
-                                summary = await self.page.locator(
-                                    "div.validation-summary-errors"
-                                ).inner_text()
+                                errors = await self.page.locator(".field-validation-error, .validation-summary-errors").all_inner_texts()
+                                error_msgs = [e.strip() for e in errors if e.strip()]
+                                summary = " | ".join(error_msgs) if error_msgs else "Unknown validation error"
                                 print(f"    {summary}")
                                 result["details"]["errors"] = summary
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                print(f"    Failed to read errors: {e}")
+                                result["details"]["errors"] = "Unknown validation error"
                             return result
 
                         print(f"[{self.person_label}]    Captcha rejected")
