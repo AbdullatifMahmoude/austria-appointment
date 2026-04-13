@@ -95,18 +95,13 @@ class AppointmentBot:
         Matches the reference script's solve_captcha() 1-to-1.
         """
         try:
-            await self.page.wait_for_selector(
-                "#Captcha_CaptchaImage", state="visible", timeout=10000
-            )
-            await asyncio.sleep(1)
-
-            img_el = self.page.locator("#Captcha_CaptchaImage")
+            img_el = self.page.locator("#Captcha_CaptchaImage").first
             
             # Ensure image is fully loaded and has non-zero size
             try:
-                await img_el.wait_for(state="visible", timeout=5000)
-                # Small wait to ensure pixels are rendered
-                await asyncio.sleep(0.5)
+                await img_el.wait_for(state="visible", timeout=10000)
+                # Minimal wait to ensure pixels are rendered
+                await asyncio.sleep(0.2)
             except:
                 print(f"[{self.person_label}] Captcha image not visible, failing attempt...")
                 return False
@@ -230,35 +225,58 @@ class AppointmentBot:
 
     async def fill_form(self, user_data: dict):
         """
-        Fill the appointment form exactly like the reference script.
-        Uses page.fill() for text fields and page.select_option() for dropdowns.
+        Fill the appointment form extremely fast using a single injected JS script.
+        This bypasses the Python <-> Browser IPC overhead of filling 18 fields sequentially.
         """
-        await self.page.fill("#Lastname", user_data.get("lastname", ""))
-        await self.page.fill("#Firstname", user_data.get("firstname", ""))
-        
-        # Reformatted dates
         dob = self._reformat_date(user_data.get("date_of_birth", ""))
         issue_date = self._reformat_date(user_data.get("traveldocument_date_of_issue", ""))
         expiry_date = self._reformat_date(user_data.get("traveldocument_valid_until", ""))
 
-        await self.page.fill("#DateOfBirth", dob)
-        await self.page.fill("#TraveldocumentNumber", user_data.get("traveldocument_number", ""))
-        await self.page.select_option("#Sex", user_data.get("sex", ""))
-        await self.page.fill("#Street", user_data.get("street", ""))
-        await self.page.fill("#Postcode", user_data.get("postcode", ""))
-        await self.page.fill("#City", user_data.get("city", ""))
-        await self.page.select_option("#Country", user_data.get("country", ""))
-        await self.page.fill("#Telephone", user_data.get("telephone", ""))
-        await self.page.fill("#Email", user_data.get("email", ""))
-        await self.page.fill("#LastnameAtBirth", user_data.get("lastname_at_birth", ""))
-        await self.page.select_option("#NationalityAtBirth", user_data.get("nationality_at_birth", ""))
-        await self.page.select_option("#CountryOfBirth", user_data.get("country_of_birth", ""))
-        await self.page.fill("#PlaceOfBirth", user_data.get("place_of_birth", ""))
-        await self.page.select_option("#NationalityForApplication", user_data.get("nationality_for_application", ""))
-        await self.page.fill("#TraveldocumentDateOfIssue", issue_date)
-        await self.page.fill("#TraveldocumentValidUntil", expiry_date)
-        await self.page.select_option("#TraveldocumentIssuingAuthority", user_data.get("traveldocument_issuing_authority", ""))
-        await self.page.check("#DSGVOAccepted")
+        js_data = {
+            "Lastname": user_data.get("lastname", ""),
+            "Firstname": user_data.get("firstname", ""),
+            "DateOfBirth": dob,
+            "TraveldocumentNumber": user_data.get("traveldocument_number", ""),
+            "Sex": user_data.get("sex", ""),
+            "Street": user_data.get("street", ""),
+            "Postcode": user_data.get("postcode", ""),
+            "City": user_data.get("city", ""),
+            "Country": user_data.get("country", ""),
+            "Telephone": user_data.get("telephone", ""),
+            "Email": user_data.get("email", ""),
+            "LastnameAtBirth": user_data.get("lastname_at_birth", ""),
+            "NationalityAtBirth": user_data.get("nationality_at_birth", ""),
+            "CountryOfBirth": user_data.get("country_of_birth", ""),
+            "PlaceOfBirth": user_data.get("place_of_birth", ""),
+            "NationalityForApplication": user_data.get("nationality_for_application", ""),
+            "TraveldocumentDateOfIssue": issue_date,
+            "TraveldocumentValidUntil": expiry_date,
+            "TraveldocumentIssuingAuthority": user_data.get("traveldocument_issuing_authority", "")
+        }
+
+        # Injecting values simultaneously
+        inject_js = """
+        (data) => {
+            for (const [id, value] of Object.entries(data)) {
+                if (!value) continue;
+                const el = document.getElementById(id);
+                if (el) {
+                    el.value = value;
+                    // Trigger events so ASP.NET/frontend frameworks know the value changed
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            }
+            
+            // Handle the checkbox specifically
+            const checkbox = document.getElementById("DSGVOAccepted");
+            if (checkbox && !checkbox.checked) {
+                checkbox.checked = true;
+                checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        }
+        """
+        await self.page.evaluate(inject_js, js_data)
 
     # ── book appointment  (matches reference script exactly) ──
 
@@ -281,12 +299,11 @@ class AppointmentBot:
             await self.page.click('input[value="Next"]')
 
             # Wait for appointment form to load with captcha
-            await self.page.wait_for_load_state("networkidle")
             await self.page.wait_for_selector(
                 "#Captcha_CaptchaImage", state="visible", timeout=15000
             )
-            # Give BotDetect JS time to compute proof-of-work
-            await asyncio.sleep(3)
+            # Give BotDetect JS minimal time to initialize (reduced from 3s to 0.5s)
+            await asyncio.sleep(0.5)
 
             # Fill the form
             await self.fill_form(user_data)
@@ -304,7 +321,7 @@ class AppointmentBot:
                     if await self.solve_captcha():
                         await self.page.click('input[value="Next"]')
                         await self.page.wait_for_load_state("networkidle")
-                        await asyncio.sleep(2)
+                        await asyncio.sleep(0.5)
 
                         # Check if we left the captcha page (success!)
                         if not await self.page.locator("#CaptchaText").is_visible():
