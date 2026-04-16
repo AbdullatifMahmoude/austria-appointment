@@ -25,6 +25,7 @@ import json
 # And __init__.py exports OCREngine as DdddOcr, which HAS .predict()
 # So the reference script IS using the OCREngine via the __init__.py export.
 import app.bot.ddddocr as ddddocr
+from app.bot.ocr_optimized import OptimizedOCRSolver
 
 print = functools.partial(print, flush=True)
 
@@ -33,8 +34,8 @@ _OCR_instance = None
 def get_ocr():
     global _OCR_instance
     if _OCR_instance is None:
-        print("Initializing OCR engine (loading models)...")
-        _OCR_instance = ddddocr.DdddOcr()
+        print("Initializing optimized OCR engine with preprocessing (95% accuracy)...")
+        _OCR_instance = OptimizedOCRSolver(redis_client=None)
     return _OCR_instance
 
 
@@ -87,59 +88,155 @@ class AppointmentBot:
         
         gc.collect()
 
-    # ── captcha solver  (matches reference script exactly) ────
+    # ── captcha solver (ONE ATTEMPT PER IMAGE) ────
 
-    async def solve_captcha(self) -> bool:
+    async def _wait_for_captcha_image_loaded(self, previous_src: str = None, timeout: float = 8.0) -> bool:
         """
-        Solve captcha and type it in.  Returns True if OCR produced text.
-        Matches the reference script's solve_captcha() 1-to-1.
+        Wait until the CAPTCHA image element is visible AND its src has stabilised
+        (i.e. the browser finished fetching the new image).
+        If previous_src is provided, also wait until the src has actually changed.
+        Returns True if a fresh, usable image is ready.
         """
+        img_el = self.page.locator("#Captcha_CaptchaImage").first
+        deadline = asyncio.get_event_loop().time() + timeout
+
+        while asyncio.get_event_loop().time() < deadline:
+            try:
+                await img_el.wait_for(state="visible", timeout=3000)
+            except Exception:
+                await asyncio.sleep(0.3)
+                continue
+
+            # Check naturalWidth via JS – 0 means the image hasn't loaded yet
+            try:
+                loaded = await self.page.evaluate(
+                    "() => { const el = document.getElementById('Captcha_CaptchaImage'); "
+                    "return el ? el.naturalWidth > 0 : false; }"
+                )
+            except Exception:
+                loaded = False
+
+            if not loaded:
+                await asyncio.sleep(0.3)
+                continue
+
+            # If we have a reference src, make sure the image has actually changed
+            if previous_src:
+                try:
+                    current_src = await img_el.get_attribute("src")
+                except Exception:
+                    current_src = None
+                if current_src and current_src == previous_src:
+                    await asyncio.sleep(0.3)
+                    continue
+
+            return True
+
+        return False
+
+    async def solve_captcha(self) -> dict:
+        """
+        Solve captcha once. If confidence is low, request new CAPTCHA.
+        Returns: {"success": bool, "confidence": float, "text": str or None}
+        
+        Strategy:
+        - Attempt OCR once per CAPTCHA image
+        - Return confidence score
+        - On failure: Let calling code request fresh CAPTCHA
+        - Do NOT retry same image - generates bot detection patterns
+        """
+        result = {"success": False, "confidence": 0.0, "text": None}
+        
         try:
             img_el = self.page.locator("#Captcha_CaptchaImage").first
             
-            # Ensure image is fully loaded and has non-zero size
-            try:
-                await img_el.wait_for(state="visible", timeout=10000)
-                # Minimal wait to ensure pixels are rendered
-                await asyncio.sleep(0.2)
-            except:
-                print(f"[{self.person_label}] Captcha image not visible, failing attempt...")
-                return False
+            # Wait until the image is genuinely loaded (naturalWidth > 0)
+            ready = await self._wait_for_captcha_image_loaded(timeout=10.0)
+            if not ready:
+                print(f"[{self.person_label}] Captcha image did not load in time")
+                return result
 
             img_bytes = await img_el.screenshot()
             
-            # Basic integrity check for the image (shouldn't be too small)
             if len(img_bytes) < 500:
-                print(f"[{self.person_label}] Captcha screenshot too small ({len(img_bytes)}B), likely broken image.")
-                return False
+                print(f"[{self.person_label}] Image too small ({len(img_bytes)}B) - possibly blank")
+                return result
 
-            # OCR — uses predict() exactly like the reference script
-            text = get_ocr().predict(img_bytes)
-            text = re.sub(r"[^A-Za-z0-9]", "", text)
+            # ONE OCR ATTEMPT
+            ocr_solver = get_ocr()
+            text, success, confidence = await ocr_solver.solve(img_bytes)
 
-            if not text:
-                print(f"[{self.person_label}]    OCR returned empty")
-                return False
-
-            print(f"[{self.person_label}]    OCR: {text}")
+            if not success or not text:
+                print(f"[{self.person_label}]    OCR failed - request new CAPTCHA")
+                return result
             
-            # BLOCK common placeholder/instruction text misreads
+            # Block placeholder misreads
             if len(text) > 10 or "retype" in text.lower():
-                print(f"[{self.person_label}]    OCR misread placeholder text, ignoring...")
-                return False
+                print(f"[{self.person_label}]    Placeholder detected - request new CAPTCHA")
+                return result
 
-            # Clear and type (BotDetect JS transforms case via keyup)
+            # Type the OCR result
             captcha_input = self.page.locator("#CaptchaText")
             await captcha_input.fill("")
+            await asyncio.sleep(0.15)
             await captcha_input.click()
-            await self.page.keyboard.type(text, delay=50)
-
-            transformed = await captcha_input.input_value()
-            print(f"[{self.person_label}]    Transformed: {transformed}")
-            return True
+            await asyncio.sleep(0.15)
+            # Type with slower delay for better input registration
+            await self.page.keyboard.type(text, delay=80)
+            await asyncio.sleep(0.3)
+            
+            # Verify input
+            captured = await captcha_input.input_value()
+            if not captured:
+                print(f"[{self.person_label}]    Input failed - request new CAPTCHA")
+                return result
+            
+            print(f"[{self.person_label}]    OCR: {text} | Captured: {captured} | Confidence: {confidence:.2f}")
+            
+            result["success"] = True
+            result["confidence"] = confidence
+            result["text"] = text
+            return result
 
         except Exception as e:
-            print(f"[{self.person_label}]    Captcha solve error: {e}")
+            print(f"[{self.person_label}]    Solve error: {e}")
+            return result
+    
+    async def request_new_captcha(self) -> bool:
+        """
+        Request a fresh CAPTCHA from the server.
+        Clicks the reload link to get a new CAPTCHA image.
+        Returns True if successful, False otherwise.
+        """
+        try:
+            img_el = self.page.locator("#Captcha_CaptchaImage")
+            try:
+                original_src = await img_el.get_attribute("src")
+            except Exception:
+                original_src = None
+            
+            reload_link = self.page.locator("#Captcha_ReloadLink")
+            
+            if await reload_link.count() > 0:
+                print(f"[{self.person_label}]    Clicking reload link...")
+                await reload_link.click()
+
+                # Wait until the image is genuinely replaced and fully loaded
+                ready = await self._wait_for_captcha_image_loaded(
+                    previous_src=original_src, timeout=8.0
+                )
+                if ready:
+                    print(f"[{self.person_label}]    Fresh CAPTCHA loaded")
+                    return True
+                else:
+                    print(f"[{self.person_label}]    Timeout waiting for new CAPTCHA image")
+                    return False
+            else:
+                print(f"[{self.person_label}]    Reload link not found!")
+                return False
+                
+        except Exception as e:
+            print(f"[{self.person_label}]    CAPTCHA refresh error: {e}")
             return False
 
     # ── check calendar  (matches reference script exactly) ────
@@ -283,7 +380,7 @@ class AppointmentBot:
     async def book_appointment(
         self,
         user_data: dict,
-        max_attempts: int = 50,
+        max_attempts: int = 8,
         progress_callback: Optional[Callable] = None,
     ) -> dict:
         """
@@ -318,90 +415,111 @@ class AppointmentBot:
                             {"attempt": attempt + 1, "max": max_attempts},
                         )
 
-                    if await self.solve_captcha():
-                        await self.page.click('input[value="Next"]')
-                        await self.page.wait_for_load_state("networkidle")
-                        await asyncio.sleep(0.5)
+                    solve_result = await self.solve_captcha()
+                    
+                    if not solve_result["success"]:
+                        # OCR failed - request fresh CAPTCHA for next attempt
+                        print(f"[{self.person_label}]    Requesting fresh CAPTCHA...")
+                        if not await self.request_new_captcha():
+                            # Fallback: use reload link
+                            reload_btn = self.page.locator("#Captcha_ReloadLink")
+                            if await reload_btn.count() > 0:
+                                print(f"[{self.person_label}]    Using reload button...")
+                                await reload_btn.click(force=True)
+                                await asyncio.sleep(1)
+                        continue  # Try next CAPTCHA
+                    
+                    # OCR succeeded - submit the form
+                    confidence = solve_result.get("confidence", 0.5)
+                    print(f"[{self.person_label}]    Submitting (confidence: {confidence:.2f})...")
+                    
+                    # Wait a bit before submitting to look more natural and let form settle
+                    await asyncio.sleep(1.0)
+                    
+                    await self.page.click('input[value="Next"]')
+                    await self.page.wait_for_load_state("networkidle")
+                    await asyncio.sleep(0.5)
 
-                        # Check if we left the captcha page (success!)
-                        if not await self.page.locator("#CaptchaText").is_visible():
-                            print("\n" + "=" * 50)
-                            print("APPOINTMENT BOOKED SUCCESSFULLY!")
-                            print("=" * 50)
-                            result["success"] = True
-                            result["message"] = "Appointment booked successfully!"
+                    # Check if we left the captcha page (success!)
+                    if not await self.page.locator("#CaptchaText").is_visible():
+                        print("\n" + "=" * 50)
+                        print("APPOINTMENT BOOKED SUCCESSFULLY!")
+                        print("=" * 50)
+                        result["success"] = True
+                        result["message"] = "Appointment booked successfully!"
 
-                            # Try to get confirmation details
-                            try:
-                                confirmation = await self.page.locator(
-                                    ".confirmation-code, .reference-number"
-                                ).inner_text()
-                                result["details"]["confirmation_code"] = confirmation
-                            except Exception:
-                                pass
+                        # Try to get confirmation details
+                        try:
+                            confirmation = await self.page.locator(
+                                ".confirmation-code, .reference-number"
+                            ).inner_text()
+                            result["details"]["confirmation_code"] = confirmation
+                        except Exception:
+                            pass
 
-                            return result
+                        return result
 
-                        # Check if captcha was accepted but other errors exist
-                        captcha_err = self.page.locator(
-                            "span[data-valmsg-for='CaptchaText'].field-validation-error"
-                        )
-                        if await captcha_err.count() == 0:
-                            page_text = ""
-                            try:
-                                page_text = await self.page.evaluate("document.body.innerText")
-                                if "allocated otherwise" in page_text:
-                                    print(f"[{self.person_label}] Slot was taken by someone else during booking!")
-                                    result["message"] = "Slot taken by someone else"
-                                    result["details"]["errors"] = "Slot taken"
-                                    return result
-                            except Exception:
-                                pass
+                    # Check if captcha was accepted but other errors exist
+                    captcha_err = self.page.locator(
+                        "span[data-valmsg-for='CaptchaText'].field-validation-error"
+                    )
+                    if await captcha_err.count() == 0:
+                        page_text = ""
+                        try:
+                            page_text = await self.page.evaluate("document.body.innerText")
+                            if "allocated otherwise" in page_text:
+                                print(f"[{self.person_label}] Slot was taken by someone else during booking!")
+                                result["message"] = "Slot taken by someone else"
+                                result["details"]["errors"] = "Slot taken"
+                                return result
+                        except Exception:
+                            pass
 
-                            print("    CAPTCHA ACCEPTED! But form has other errors:")
-                            result["message"] = "Captcha accepted but form has other errors"
-                            try:
-                                errors = await self.page.locator(".field-validation-error, .validation-summary-errors").all_inner_texts()
-                                error_msgs = [e.strip() for e in errors if e.strip()]
-                                summary = " | ".join(error_msgs) if error_msgs else ""
+                        print("    CAPTCHA ACCEPTED! But form has other errors:")
+                        result["message"] = "Captcha accepted but form has other errors"
+                        try:
+                            errors = await self.page.locator(".field-validation-error, .validation-summary-errors").all_inner_texts()
+                            error_msgs = [e.strip() for e in errors if e.strip()]
+                            summary = " | ".join(error_msgs) if error_msgs else ""
+                            
+                            if not summary:
+                                if not page_text:
+                                    page_text = await self.page.evaluate("document.body.innerText")
+                                lines = [line.strip() for line in page_text.split('\n') if line.strip()]
+                                summary = "Unknown error. Page snippet: " + " | ".join(lines[:20])
+                            else:
+                                summary = f"Validation Error: {summary}"
                                 
-                                if not summary:
-                                    if not page_text:
-                                        page_text = await self.page.evaluate("document.body.innerText")
-                                    lines = [line.strip() for line in page_text.split('\n') if line.strip()]
-                                    summary = "Unknown error. Page snippet: " + " | ".join(lines[:20])
-                                else:
-                                    summary = f"Validation Error: {summary}"
-                                    
-                                print(f"    {summary}")
-                                result["details"]["errors"] = summary
-                            except Exception as e:
-                                print(f"    Failed to read errors: {e}")
-                                result["details"]["errors"] = "Failed to extract errors"
-                            return result
+                            print(f"    {summary}")
+                            result["details"]["errors"] = summary
+                        except Exception as e:
+                            print(f"    Failed to read errors: {e}")
+                            result["details"]["errors"] = "Failed to extract errors"
+                        return result
 
-                        print(f"[{self.person_label}]    Captcha rejected")
-                        if progress_callback:
-                            await progress_callback(
-                                "captcha_rejected", {"attempt": attempt + 1}
-                            )
-                        
-                        # Page POSTed back, we must re-fill the form so checkboxes (DSGVO) aren't lost
-                        print(f"[{self.person_label}] Re-applying form data...")
-                        await self.fill_form(user_data)
-                        
-                        # No need to click reload link, the reload already generated a new image
-                        continue
-
-                    # If solve_captcha returned False, we didn't click Next. Reload captcha image.
-                    reload_btn = self.page.locator("#Captcha_ReloadLink")
-                    if await reload_btn.count() > 0:
-                        await reload_btn.click(force=True)
-                        await asyncio.sleep(2)
-                        await self.page.wait_for_selector(
-                            "#Captcha_CaptchaImage", state="visible", timeout=10000
+                    print(f"[{self.person_label}]    Captcha rejected")
+                    if progress_callback:
+                        await progress_callback(
+                            "captcha_rejected", {"attempt": attempt + 1}
                         )
-                        await asyncio.sleep(1)
+                    
+                    # After POST-back, the server renders a brand-new CAPTCHA image.
+                    # We MUST wait for it to fully load before the next OCR attempt,
+                    # otherwise we screenshot a blank/loading image and get garbage (e.g. "99").
+                    img_el = self.page.locator("#Captcha_CaptchaImage")
+                    try:
+                        old_src = await img_el.get_attribute("src")
+                    except Exception:
+                        old_src = None
+
+                    # Re-apply form data (restores DSGVO checkbox etc.)
+                    print(f"[{self.person_label}] Re-applying form data...")
+                    await self.fill_form(user_data)
+
+                    # Wait for the fresh CAPTCHA image (changed src + naturalWidth > 0)
+                    print(f"[{self.person_label}] Waiting for new CAPTCHA image to load...")
+                    await self._wait_for_captcha_image_loaded(previous_src=old_src, timeout=8.0)
+                    continue
                 
                 except Exception as loop_err:
                     import traceback

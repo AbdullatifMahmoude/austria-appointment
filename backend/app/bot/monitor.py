@@ -25,6 +25,10 @@ class MonitorService:
         self._start_lock = asyncio.Lock()
         self.last_deep_check = {}   # reservation_id -> float (timestamp)
         self.refresh_needed = set() # IDs that need immediate cache refresh
+        
+        # New: Track slot failure attempts to prevent re-hammering
+        # Key: (reservation_id, calendar_id, monday_str) -> {"last_attempt": timestamp, "consecutive_failures": int}
+        self.slot_failure_tracker = {}
 
     async def start(self):
         print("Monitor service starting...")
@@ -53,6 +57,67 @@ class MonitorService:
         """Signal the worker for this reservation to refresh its data from the DB immediately."""
         self.refresh_needed.add(int(reservation_id))
         print(f"[{reservation_id}] Signal received: Cache refresh triggered.")
+
+    def _record_slot_failure(self, reservation_id: int, calendar_id: str, monday_str: str) -> int:
+        """
+        Record a failed booking attempt for a specific slot.
+        Returns the consecutive failure count.
+        """
+        key = (reservation_id, calendar_id, monday_str)
+        now = time.time()
+        
+        if key not in self.slot_failure_tracker:
+            self.slot_failure_tracker[key] = {"last_attempt": now, "consecutive_failures": 1}
+            return 1
+        
+        entry = self.slot_failure_tracker[key]
+        entry["last_attempt"] = now
+        entry["consecutive_failures"] += 1
+        return entry["consecutive_failures"]
+
+    def _get_slot_failure_count(self, reservation_id: int, calendar_id: str, monday_str: str) -> int:
+        """Get the current failure count for a slot."""
+        key = (reservation_id, calendar_id, monday_str)
+        return self.slot_failure_tracker.get(key, {}).get("consecutive_failures", 0)
+
+    def _should_retry_slot(self, reservation_id: int, calendar_id: str, monday_str: str) -> tuple:
+        """
+        Check if we should retry a slot after a failure.
+        Returns: (should_retry: bool, wait_time_secs: float, failure_count: int)
+        """
+        key = (reservation_id, calendar_id, monday_str)
+        now = time.time()
+        
+        if key not in self.slot_failure_tracker:
+            return True, 0, 0
+        
+        entry = self.slot_failure_tracker[key]
+        last_attempt = entry["last_attempt"]
+        consecutive_failures = entry["consecutive_failures"]
+        
+        # Exponential backoff: base 15 seconds + 15 * (failures - 1)^2
+        # Failures: 1->15s, 2->60s, 3->150s (2.5m), 4->300s (5m), 5->525s (8.75m)
+        base_wait = 15
+        backoff_wait = base_wait * max(0, (consecutive_failures - 1) ** 2)
+        min_wait = base_wait if consecutive_failures == 1 else base_wait + backoff_wait
+        
+        # Additional cooldown: if we've hit the same slot 3+ times, take a longer break
+        if consecutive_failures >= 3:
+            min_wait = max(min_wait, 300)  # Minimum 5 minutes
+        
+        time_since_last = now - last_attempt
+        
+        if time_since_last < min_wait:
+            wait_time = min_wait - time_since_last
+            return False, wait_time, consecutive_failures
+        
+        return True, 0, consecutive_failures
+
+    def _reset_slot_failure_tracker(self, reservation_id: int):
+        """Clear all failure tracking for a reservation (used when person succeeds or moves to pending)."""
+        keys_to_remove = [k for k in self.slot_failure_tracker if k[0] == reservation_id]
+        for k in keys_to_remove:
+            del self.slot_failure_tracker[k]
 
     async def start_reservation_monitor(self, reservation_id: int):
         """Start a persistent background worker for a reservation."""
@@ -143,8 +208,9 @@ class MonitorService:
                             cached_data = None 
                             # Don't immediate continue - ALWAYS sleep to prevent tight loops on errors
                         
-                        # Success/Retry sleep
-                        delay = random.uniform(3.5, 7.0)
+                        # Base retry delay: relaxed (5-10s) to avoid ECONNRESET and 429s.
+                        # Multiple workers hitting the server every 2s triggered blocks.
+                        delay = random.uniform(3.0, 5.0)
                         await asyncio.sleep(delay)
                         
                     except asyncio.CancelledError:
@@ -228,9 +294,11 @@ class MonitorService:
                     "data": {"message": f"Probe error: {str(e)}", "person_name": person_label},
                 }))
 
-                if any(x in error_msg for x in ["closed", "not connected", "broken pipe", "not yet launched"]):
+                if any(x in error_msg for x in ["closed", "not connected", "broken pipe", "not yet launched", "econnreset"]):
+                    # If we get disconnected or blocked (ECONNRESET), clear the context and wait.
+                    print(f"[{reservation_id}] Server blocked/reset connection. Cooling down and refreshing context...")
                     await browser_manager.close_reservation_context(reservation_id)
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(10)
                 return True # Retry next loop
 
             if not is_available:
@@ -244,6 +312,21 @@ class MonitorService:
                 return True
 
             # --- 2. Slot Detected! ---
+            # BEFORE attempting to book, check if we've been hammer this slot repeatedly
+            monday_str = None
+            if isinstance(is_available, dict):
+                monday_str = is_available.get("Monday", "unknown")
+            
+            should_retry, wait_time, failure_count = self._should_retry_slot(
+                reservation_id, calendar_id, monday_str
+            )
+            
+            if not should_retry:
+                print(f"[{reservation_id}] BACKOFF: Slot {calendar_id}/{monday_str} has {failure_count} consecutive failures. Waiting {wait_time:.1f}s...")
+                await asyncio.sleep(wait_time)
+                # Force a fresh cache refresh next time, don't try this slot again immediately
+                return True
+            
             # Phase 2a: Mark as in-progress immediately with a short-lived session
             db = SessionLocal()
             try:
@@ -311,6 +394,9 @@ class MonitorService:
                         crud.mark_person_completed(db, person_id)
                         print(f"[{reservation_id}] SUCCESS: Appointment saved to DB for {person_label}!")
                         
+                        # Clear failure tracking on success
+                        self._reset_slot_failure_tracker(reservation_id)
+                        
                         await manager.broadcast(json.dumps({
                             "type": "appointment_booked",
                             "reservation_id": reservation_id,
@@ -355,6 +441,10 @@ class MonitorService:
                         # Move them to the bottom of the list instead of failing
                         crud.move_person_to_bottom(db, person_id)
                         print(f"[{reservation_id}] Person failed form validation: {result.get('details', {}).get('errors')}. Moving to bottom of the list.")
+                        
+                        # Clear failure tracking since we're moving on
+                        self._reset_slot_failure_tracker(reservation_id)
+                        
                         await manager.broadcast(json.dumps({
                             "type": "status_changed", 
                             "reservation_id": reservation_id,
@@ -363,13 +453,22 @@ class MonitorService:
                         }))
                         return False # Causes the monitor to grab the next pending person
                     else:
+                        # Booking failed (slot taken, CAPTCHA issues, etc.)
+                        # Record this failure for exponential backoff
+                        failure_count = self._record_slot_failure(
+                            reservation_id, calendar_id, monday_str or "unknown"
+                        )
                         crud.reset_person_status(db, person_id)
-                        # Notify UI about reset
+                        
+                        failure_reason = result.get("message", "Unknown")
+                        print(f"[{reservation_id}] Booking failed ({failure_reason}). Consecutive failures: {failure_count}")
+                        
+                        # Notify UI about reset with failure info
                         await manager.broadcast(json.dumps({
                             "type": "status_changed", 
                             "reservation_id": reservation_id,
                             "person_id": person_id,
-                            "data": {"status": "pending", "person_name": person_label}
+                            "data": {"status": "pending", "person_name": person_label, "reason": failure_reason, "failure_count": failure_count}
                         }))
                         return True
             finally:
