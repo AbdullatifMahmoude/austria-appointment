@@ -32,9 +32,9 @@ class OptimizedOCRSolver:
     def normalize_text(text: str) -> str:
         """
         Normalize OCR output for consistency.
-        - Remove non-alphanumeric
+        - Remove non-alphanumeric and convert to uppercase.
         """
-        return re.sub(r"[^A-Za-z0-9]", "", text)
+        return re.sub(r"[^A-Za-z0-9]", "", text).upper()
     
     @staticmethod
     def validate_text(text: str) -> bool:

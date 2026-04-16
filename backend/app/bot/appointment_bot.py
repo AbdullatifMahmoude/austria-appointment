@@ -181,8 +181,8 @@ class AppointmentBot:
             await asyncio.sleep(0.15)
             await captcha_input.click()
             await asyncio.sleep(0.15)
-            # Type with slower delay for better input registration
-            await self.page.keyboard.type(text, delay=80)
+            # Type with slower delay for better input registration (Ensure uppercase)
+            await self.page.keyboard.type(text.upper(), delay=80)
             await asyncio.sleep(0.3)
             
             # Verify input

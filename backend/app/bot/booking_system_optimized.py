@@ -220,7 +220,7 @@ class OptimizedBookingWorker:
             # Type CAPTCHA text
             captcha_input = self.page.locator("#CaptchaText")
             await captcha_input.fill("")
-            await captcha_input.type(text, delay=30)
+            await captcha_input.type(text.upper(), delay=30)
             
             # Submit
             await self.page.click('input[value="Next"]')
