@@ -399,11 +399,24 @@ class AppointmentBot:
             await self.page.wait_for_selector(
                 "#Captcha_CaptchaImage", state="visible", timeout=15000
             )
-            # Give BotDetect JS minimal time to initialize (reduced from 3s to 0.5s)
-            await asyncio.sleep(0.5)
+            # Give BotDetect JS time to initialize and render the first image
+            await asyncio.sleep(1.0)
+
+            # Capture src BEFORE filling the form. fill_form() fires change/input
+            # events on all 18 fields which causes BotDetect to silently refresh
+            # the CAPTCHA image. Without tracking the old src we would OCR the
+            # stale/transitioning image on attempt 1 and always fail.
+            img_el_pre = self.page.locator("#Captcha_CaptchaImage").first
+            try:
+                pre_fill_src = await img_el_pre.get_attribute("src")
+            except Exception:
+                pre_fill_src = None
 
             # Fill the form
             await self.fill_form(user_data)
+
+            # Wait for BotDetect to deliver the post-fill refreshed CAPTCHA image
+            await self._wait_for_captcha_image_loaded(previous_src=pre_fill_src, timeout=6.0)
 
             for attempt in range(max_attempts):
                 try:
@@ -433,12 +446,9 @@ class AppointmentBot:
                     confidence = solve_result.get("confidence", 0.5)
                     print(f"[{self.person_label}]    Submitting (confidence: {confidence:.2f})...")
                     
-                    # Wait a bit before submitting to look more natural and let form settle
-                    await asyncio.sleep(1.0)
-                    
                     await self.page.click('input[value="Next"]')
-                    await self.page.wait_for_load_state("networkidle")
-                    await asyncio.sleep(0.5)
+                    await self.page.wait_for_load_state("domcontentloaded")
+                    await asyncio.sleep(0.3)
 
                     # Check if we left the captcha page (success!)
                     if not await self.page.locator("#CaptchaText").is_visible():
