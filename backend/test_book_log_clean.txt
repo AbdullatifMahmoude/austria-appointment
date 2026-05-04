@@ -1,5 +1,0 @@
-﻿Testing book_direct JS injection...
-
-[Test] Processing DIRECT BOOKING for Cal: 44281520
-[Test] Direct inject timed out waiting for slots. Aborting direct hook.
-Result: {'success': False, 'message': 'Failed to inject direct POST hook'}
