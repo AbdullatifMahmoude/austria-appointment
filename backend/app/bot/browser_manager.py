@@ -67,22 +67,37 @@ class BrowserManager:
                         pass
                     self.browser = None
                 
-                print("Launching new Chromium instance...")
+                browser_endpoint = settings.BROWSER_WS_ENDPOINT.strip()
+                connect_type = settings.BROWSER_CONNECT_TYPE.strip().lower()
+
+                if browser_endpoint:
+                    print("Connecting to remote Chromium instance...")
+                else:
+                    print("Launching new Chromium instance...")
+
                 try:
-                    self.browser = await self.playwright.chromium.launch(
-                        headless=settings.HEADLESS,
-                        args=[
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                            "--disable-gpu",
-                            "--disable-features=IsolateOrigins,site-per-process",
-                        ]
-                    )
+                    if browser_endpoint:
+                        if connect_type == "playwright":
+                            self.browser = await self.playwright.chromium.connect(browser_endpoint)
+                        else:
+                            self.browser = await self.playwright.chromium.connect_over_cdp(browser_endpoint)
+                    else:
+                        self.browser = await self.playwright.chromium.launch(
+                            headless=settings.HEADLESS,
+                            args=[
+                                "--no-sandbox",
+                                "--disable-setuid-sandbox",
+                                "--disable-dev-shm-usage",
+                                "--disable-gpu",
+                                "--no-zygote",
+                                "--disable-features=IsolateOrigins,site-per-process",
+                            ]
+                        )
                     # IMPORTANT: Clear stale contexts and pages when global browser is replaced
                     # Any existing context object is bound to the old browser instance
                     self.contexts.clear()
                     self.pages.clear()
-                    print("Global browser instance started")
+                    print("Global browser instance ready")
                 except Exception as launch_err:
                     err_str = str(launch_err).lower()
                     if any(x in err_str for x in ["closed", "not connected", "handler is closed", "connection closed"]):
@@ -92,8 +107,13 @@ class BrowserManager:
                         except:
                             pass
                         self.playwright = None
-                        # Recursively call once more to re-initialize everything
-                        return await self._ensure_browser_internal()
+                        self.browser = None
+                        raise RuntimeError(
+                            "Chromium failed to launch/connect after Playwright started. "
+                            "On FastAPI Cloud, local Chromium needs Linux system libraries that "
+                            "cannot be installed without root. Configure BROWSER_WS_ENDPOINT for "
+                            "a remote browser, or deploy with the Dockerfile on a container host."
+                        ) from launch_err
                     else:
                         raise launch_err
 

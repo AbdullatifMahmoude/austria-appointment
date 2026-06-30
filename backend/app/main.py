@@ -1,36 +1,71 @@
 import sys
 import asyncio
+import os
+import subprocess
+from pathlib import Path
+
+# Docker builds install browsers in /ms-playwright. FastAPI Cloud's Python
+# runtime does not use the Dockerfile, so fall back to writable /tmp there.
+default_browser_path = "/ms-playwright" if Path("/ms-playwright").exists() else "/tmp/ms-playwright"
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", default_browser_path)
 
 # The standard ProactorEventLoop is required for Playwright on Windows
 # to handle subprocesses. We must set it before any other imports.
 if sys.platform == 'win32':
     asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
-import os
-from pathlib import Path
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
 
-from app.database import engine, Base
+from app.database import engine, Base, SessionLocal
 from app.api import persons, monitors, reservations, websocket as ws_module
 from app.bot.monitor import monitor_service
 from app.core.config import settings
+from app import crud
 
 # Determine frontend directory
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
-# Create tables
-# Tables are created in lifespan
+def _ensure_playwright_browsers():
+    """Ensure Chromium exists for the active runtime.
+
+    FastAPI Cloud may run the Python app directly instead of building the
+    Dockerfile, so the browser has to be installed into writable /tmp on cold
+    start. This runs once during app startup, not inside every browser launch.
+    """
+    if settings.BROWSER_WS_ENDPOINT:
+        print("Remote browser endpoint configured; skipping local Chromium install.")
+        return
+
+    browser_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+    print(f"Ensuring Playwright Chromium browser is installed at {browser_path}...")
+    result = subprocess.run(
+        [sys.executable, "-m", "playwright", "install", "--with-deps", "chromium"],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env=os.environ.copy(),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Playwright Chromium install failed.\n"
+            "FastAPI Cloud must allow installing Linux system dependencies for Chromium "
+            "(for example libglib-2.0.so.0), or the app must run from the Dockerfile.\n"
+            f"STDOUT:\n{result.stdout}\n"
+            f"STDERR:\n{result.stderr}"
+        )
+    print("Playwright Chromium browser ready.")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    loop = asyncio.get_running_loop()
+
     # Verify event loop type on startup (Playwright requirement on Windows)
     if sys.platform == 'win32':
-        loop = asyncio.get_running_loop()
         loop_name = type(loop).__name__
         if 'Proactor' not in loop_name:
             raise RuntimeError(
@@ -39,11 +74,19 @@ async def lifespan(app: FastAPI):
                 "Please run the app using 'python run.py' instead of the uvicorn CLI.\n"
             )
 
+    await loop.run_in_executor(None, _ensure_playwright_browsers)
+
     # Create tables (run in thread to avoid blocking event loop)
-    loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(None, lambda: Base.metadata.create_all(bind=engine))
         print("Database tables verified/created")
+        # Seed reservations from config immediately so they're available before any requests
+        db = SessionLocal()
+        try:
+            crud.seed_reservations(db, settings.AVAILABLE_CALENDARS)
+            print(f"Seeded {len(settings.AVAILABLE_CALENDARS)} calendars into DB")
+        finally:
+            db.close()
     except Exception as e:
         print(f"Database initialization error: {e}")
         # Note: In production, you might want to exit here if DB is critical

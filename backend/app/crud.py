@@ -307,9 +307,12 @@ def get_person_appointments(db: Session, person_id: int):
 # ─── Seed Reservations ─────────────────────────────────────
 
 def seed_reservations(db: Session, calendars: dict):
-    """Seed reservation records from config if they don't exist."""
+    """Seed reservation records from config if they don't exist, and update names if they changed."""
     for calendar_id, name in calendars.items():
         existing = get_reservation_by_calendar(db, calendar_id)
         if not existing:
             db.add(models.Reservation(calendar_id=calendar_id, name=name))
+        else:
+            if existing.name != name:
+                existing.name = name
     db.commit()
